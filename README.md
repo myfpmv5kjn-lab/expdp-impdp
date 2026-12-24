@@ -18,11 +18,14 @@ Semaphore survey variables are the only runtime input.
 - The bastion OCI CLI is already configured. The job uses `oci_cli_config_file` and `oci_cli_profile` and does not create or rewrite that setup.
 - The same config file path and profile must exist on every bastion that runs CLI commands. For a cross-region run, that is both the source bastion and the target bastion.
 - The `key_file` path inside the profile must be readable on those bastions.
+- `reference_remedy` is required and must be a Remedy ticket such as `INC43523452345`.
+- Temporary resources use that ticket as their name: buckets, replication policy, Object Storage credential, auth token description, and work directories.
 
 ## Survey variables
 
 | Survey name | Fill when | Note |
 | --- | --- | --- |
+| `reference_remedy` | always | Remedy ticket. Example: `INC43523452345`. Used as the name of temporary resources such as buckets. |
 | `oci_cli_config_file` | always | Default: `/tmp/ocicli/ociconfig.cfg`. Existing OCI CLI config file on the bastion. |
 | `oci_cli_profile` | always | Default: `PAUL`. Profile name inside that config file. |
 | `source_region` | always | `DUB1`, `DUB2`, `MIL1`, `MIL2`, `RAT1`, or `RAT2`. Used for bastion and bucket. |
@@ -48,6 +51,7 @@ Semaphore survey variables are the only runtime input.
 ### ADB to Exadata, full schemas
 
 ```text
+reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = DUB1
@@ -72,6 +76,7 @@ remap_tablespace           = DATA
 ### Exadata to ADB, selected tables
 
 ```text
+reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = DUB1
@@ -96,6 +101,7 @@ remap_tablespace           =
 ### ADB to ADB, full schemas
 
 ```text
+reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = DUB1
@@ -120,6 +126,7 @@ remap_tablespace           =
 ### Exadata to Exadata, selected tables
 
 ```text
+reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = MIL1
@@ -145,7 +152,7 @@ remap_tablespace           = DATA
 
 1. Validate survey and classify source and target.
 2. Connect to each side with its own login and check the requested schemas or tables.
-3. Create the Object Storage bucket. If regions differ, create source and dest buckets and a replication policy.
+3. Create the Object Storage bucket named from `reference_remedy`. If regions differ, create the source and dest buckets with that same ticket name and a replication policy named from the ticket.
 4. Export from the source.
 5. If regions differ, wait until the dump files are present in the dest bucket.
 6. Import into the target with the remaps.
@@ -154,14 +161,14 @@ remap_tablespace           = DATA
 
 Same region:
 
-- step 1 create bucket
+- step 1 create bucket named `reference_remedy`
 - step 2 expdp
 - step 3 impdp
 - step 4 drop bucket
 
 Different regions:
 
-- step 1 create source bucket + create dest bucket + replication policy
+- step 1 create source bucket + create dest bucket + replication policy, all named from `reference_remedy`
 - step 2 expdp
 - step 3 impdp
 - step 4 drop bucket (source + dest)
