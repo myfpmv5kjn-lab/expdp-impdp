@@ -171,43 +171,52 @@ remap_tablespace           = DATA
 
 ## Flow
 
-Inventory build and survey validation run on every start, including a restart. A failed step stops the run. Cleanup stays last, so the buckets and dump files remain available for a restart.
+Each numbered step is a separate Semaphore tag, so a failed run can restart at that step. A skipped step still succeeds, so the step numbers stay the same for every source and target combination. A failed step stops the run. Cleanup stays last, so the buckets and dump files remain available for a restart.
 
+### Always
+Runs on every start, including a restart.
+- Build the dynamic inventory. ADB work uses the regional bastion. Non-ADB work uses the DB host.
+- Validate the survey. Each side must be ADB or non-ADB, not both and not neither.
+- Require either `source_schemas` or `source_tables`, not both and not neither.
+- Parse the schema or table list and the remap lists. `remap_table` is valid only with `source_tables`, and it must have the same number of entries in the same order.
+- Create `/tmp/<reference_remedy>/` on each host that runs work.
+
+### Steps
 1. **Source wallet**  
-   ADB only. Download the source wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection.
+   ADB only. Non-ADB skips this step. Find the source Autonomous Database in `source_compartment` from the PDB name in `source_adb_connect_string`. Download the wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection with `source_adb_admin_pass`.
 
 2. **Target wallet**  
-   ADB only. Download the target wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection.
+   ADB only. Non-ADB skips this step. Find the target Autonomous Database in `target_compartment` from the PDB name in `target_adb_connect_string`. Download the wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection with `target_adb_admin_pass`.
 
 3. **Source precheck**  
-   Log in to the source, confirm the PDB is open, and confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm the base path exists and has space, then create `<expdp_dir_path>/<reference_remedy>/` and the Oracle directory object for that path. If the source is non-ADB and `expdp_dir_path` is empty, confirm `DBMS_CLOUD` and the Object Store library are usable.
+   ADB: connect from the source bastion as ADMIN. Non-ADB: SSH to `source_host`, use `source_cdb` from `/etc/oratab`, and connect locally in `source_pdb`. Confirm the PDB is open. Confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm the base path exists and has space, then create `<expdp_dir_path>/<reference_remedy>/` and the Oracle directory object for that path. If the source is non-ADB and `expdp_dir_path` is empty, confirm `DBMS_CLOUD` and the Object Store library are usable.
 
 4. **Target precheck**  
-   Log in to the target, confirm the PDB is open, confirm the destination objects are absent, validate remaps, and confirm there is enough free space for the import. If the target is non-ADB, confirm `DBMS_CLOUD` and the Object Store library are usable.
+   ADB: connect from the target bastion as ADMIN. Non-ADB: SSH to `target_host`, use `target_cdb` from `/etc/oratab`, and connect locally in `target_pdb`. Confirm the PDB is open. Confirm the destination schemas or tables are absent. Validate `remap_schema`, `remap_table`, and `remap_tablespace`. If `remap_tablespace` is filled, confirm that tablespace exists. Confirm free space for the recorded source size: database storage on ADB, destination tablespace space on non-ADB. If the target is non-ADB, confirm `DBMS_CLOUD` and the Object Store library are usable.
 
 5. **Bucket**  
-   Create or reuse the `reference_remedy` bucket in `source_compartment`. Cross-region runs also create the target bucket in `target_compartment` and the replication policy.
+   Use `oci_cli_config_file` and `oci_cli_profile`. Create or reuse the `reference_remedy` bucket in `source_compartment` and `source_region`. Cross-region runs also create the same bucket name in `target_compartment` and `target_region`, then create the replication policy named from `reference_remedy`. Same-region runs skip the target bucket and the replication policy. A CLI, profile, or permission problem fails this step.
 
 6. **Source Object Storage credential**  
-   Create a temporary auth token and the source DBMS_CLOUD credential when export writes directly to the bucket URI.
+   Runs only when `expdp_dir_path` is empty. Create a temporary auth token with the bastion CLI, then create the source DBMS_CLOUD credential named from `reference_remedy`. ADB does this as ADMIN. Non-ADB does this on the source database. If `expdp_dir_path` is filled, skip this step.
 
 7. **Export**  
-   Run `expdp`. If `expdp_dir_path` is filled, write the dump files to `<expdp_dir_path>/<reference_remedy>/`. If it is empty, write the dump files directly to the source bucket URI. Fail the step if Data Pump reports errors.
+   Run `expdp` for `source_schemas` or `source_tables`. Write the log to `/tmp/<reference_remedy>/`. If `expdp_dir_path` is filled, write the dump files to `<expdp_dir_path>/<reference_remedy>/`. If it is empty, write the dump files directly to the source bucket URI with the source credential. Fail the step if Data Pump reports errors.
 
 8. **Copy export files to bucket**  
-   Runs only when `expdp_dir_path` is filled. Copy the dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket.
+   Runs only when `expdp_dir_path` is filled. Otherwise skip this step. Copy the dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket. If that path is ASM, read the files on the source host first, then upload them.
 
 9. **Wait for replication**  
-   Cross-region only. Wait until the dump files are in the target bucket.
+   Cross-region only. Same-region runs skip this step. Wait until every dump file is present in the target bucket.
 
 10. **Target Object Storage credential**  
-    Create a temporary auth token and the target DBMS_CLOUD credential.
+    Required for ADB and non-ADB, because import reads from the bucket. Create a temporary auth token with the bastion CLI, then create the target DBMS_CLOUD credential named from `reference_remedy`.
 
 11. **Import**  
-    Run `impdp` from the bucket with the remaps. Same-region runs read the source bucket. Cross-region runs read the target bucket. Fail the step if Data Pump reports errors.
+    Run `impdp` from the bucket with the target credential. Same-region runs read the source bucket. Cross-region runs read the target bucket. Apply `remap_schema`, `remap_table`, and `remap_tablespace` when those fields are filled. Write the log to `/tmp/<reference_remedy>/`. Fail the step if Data Pump reports errors.
 
 12. **Cleanup**  
-    Drop temporary credentials and delete the temporary auth tokens created for this run. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete `<expdp_dir_path>/<reference_remedy>/` and its Oracle directory object.
+    Drop the temporary DBMS_CLOUD credentials and delete the temporary auth tokens created for this run. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete `<expdp_dir_path>/<reference_remedy>/` and its Oracle directory object.
 
 ## Bastion routing
 
