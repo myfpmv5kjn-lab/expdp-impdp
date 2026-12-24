@@ -130,6 +130,8 @@
          where object_name='DBMS_CLOUD' and object_type in ('PACKAGE','PACKAGE BODY') and status='VALID';
         exit
         EOF
+      args:
+        executable: /bin/bash
       register: target_probe
       changed_when: false
       failed_when: false

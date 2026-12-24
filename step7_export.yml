@@ -12,6 +12,8 @@
     source_schema_list: "{{ hostvars['localhost']['source_schema_list'] }}"
     source_table_list: "{{ hostvars['localhost']['source_table_list'] }}"
     use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    expdp_full_path: "{{ hostvars['localhost']['expdp_full_path'] }}"
+    expdp_is_asm: "{{ hostvars['localhost']['expdp_is_asm'] }}"
     directory_name: "{{ hostvars['localhost']['directory_name'] }}"
     credential_name: "{{ hostvars['localhost']['credential_name'] }}"
     bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
@@ -242,7 +244,18 @@
       shell: |
         set -euo pipefail
         PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        python3 -c 'import sys; secret=sys.argv[1]; text=open(sys.argv[2]).read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS" "{{ workdir }}/expdp.par"
+        python3 - "$PASS" "{{ workdir }}/expdp.par" <<'PY'
+        import sys
+        secret, path = sys.argv[1], sys.argv[2]
+        text = open(path).read()
+        forms = []
+        if secret:
+            forms = [secret, secret.replace("\\", "\\\\").replace('"', '\\"'), secret.replace("\\", "\\\\")]
+        for form in sorted(set(forms), key=len, reverse=True):
+            if form:
+                text = text.replace(form, "********")
+        print(text, end="")
+        PY
       args:
         executable: /bin/bash
       register: expdp_par_adb
@@ -281,6 +294,8 @@
           cp -a "{{ expdp_full_path }}/expdp_datapump.log" "{{ workdir }}/expdp_datapump.log"
           chmod 644 "{{ workdir }}/expdp_datapump.log"
         fi
+      args:
+        executable: /bin/bash
       when:
         - source_type != 'adb'
         - use_expdp_dir | bool
@@ -288,18 +303,61 @@
 
     - name: Collect ASM Data Pump export log
       become: true
+      become_user: grid
       shell: |
         set -euo pipefail
         export ORACLE_SID=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f1)
         export ORACLE_HOME=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f2)
         export PATH=$ORACLE_HOME/bin:$PATH
+        STAGE="/tmp/{{ reference_remedy }}_expdp_datapump.log"
+        rm -f "$STAGE"
         if asmcmd ls "{{ expdp_full_path }}/expdp_datapump.log" >/dev/null 2>&1; then
-          asmcmd cp "{{ expdp_full_path }}/expdp_datapump.log" "{{ workdir }}/expdp_datapump.log"
-          chown oracle:oinstall "{{ workdir }}/expdp_datapump.log" || true
-          chmod 644 "{{ workdir }}/expdp_datapump.log" || true
+          asmcmd cp "{{ expdp_full_path }}/expdp_datapump.log" "$STAGE"
+          chmod 644 "$STAGE"
+          echo "ASM_LOG_STAGED=$STAGE"
+        else
+          echo "ASM_LOG=MISSING"
         fi
       args:
         executable: /bin/bash
+      register: asm_export_log
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Show ASM export log collection
+      debug:
+        var: asm_export_log.stdout_lines
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Move ASM export log into the working directory
+      become: true
+      shell: |
+        set -euo pipefail
+        STAGE="/tmp/{{ reference_remedy }}_expdp_datapump.log"
+        if [ -f "$STAGE" ]; then
+          mv "$STAGE" "{{ workdir }}/expdp_datapump.log"
+          chown oracle:oinstall "{{ workdir }}/expdp_datapump.log"
+          chmod 644 "{{ workdir }}/expdp_datapump.log"
+          echo "ASM_LOG_READY={{ workdir }}/expdp_datapump.log"
+        else
+          echo "ASM_LOG=MISSING"
+        fi
+      args:
+        executable: /bin/bash
+      register: asm_export_log_move
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Show ASM export log move
+      debug:
+        var: asm_export_log_move.stdout_lines
       when:
         - source_type != 'adb'
         - use_expdp_dir | bool
@@ -330,7 +388,10 @@
         src, dest, secret = sys.argv[1], sys.argv[2], sys.argv[3]
         text = open(src, errors="replace").read() if __import__("os").path.exists(src) else ""
         if secret:
-            text = text.replace(secret, "********")
+            forms = [secret, secret.replace("\\", "\\\\").replace('"', '\\"'), secret.replace("\\", "\\\\")]
+            for form in sorted(set(forms), key=len, reverse=True):
+                if form:
+                    text = text.replace(form, "********")
         open(dest, "w").write("==== expdp stdout ====\n" + text)
         PY
         rm -f "{{ workdir }}/source_adb_admin.pass"

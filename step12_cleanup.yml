@@ -725,6 +725,15 @@
         path: "/tmp/{{ reference_remedy }}_stage"
         state: absent
 
+    - name: Remove staged ASM export log
+      delegate_to: source_db
+      become: true
+      file:
+        path: "/tmp/{{ reference_remedy }}_expdp_datapump.log"
+        state: absent
+      failed_when: false
+      when: hostvars['localhost']['source_type'] != 'adb'
+
     - name: Cleanup completed
       debug:
         msg: "Cleanup finished for {{ reference_remedy }}"

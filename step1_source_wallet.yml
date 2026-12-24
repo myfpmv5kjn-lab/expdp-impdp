@@ -59,7 +59,7 @@
             db_name = str(item.get("db-name") or item.get("db_name") or "").upper()
             display = str(item.get("display-name") or item.get("display_name") or "").upper()
             state = str(item.get("lifecycle-state") or item.get("lifecycle_state") or "")
-            if db_name == pdb or display == pdb:
+            if db_name == pdb:
                 matches.append((item.get("id"), db_name, display, state))
         if len(matches) == 0:
             print("MATCH_COUNT=0")

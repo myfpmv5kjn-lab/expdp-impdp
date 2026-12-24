@@ -198,7 +198,7 @@ Runs on every start, including a restart.
    Use `oci_cli_config_file` and `oci_cli_profile`. Create or reuse the `reference_remedy` bucket in `source_compartment` and `source_region`. Cross-region runs also create the same bucket name in `target_compartment` and `target_region`, then create the replication policy named from `reference_remedy`. Same-region runs skip the target bucket and the replication policy. A CLI, profile, or permission problem fails this step.
 
 6. **Source Object Storage credential**  
-   Runs only when `expdp_dir_path` is empty. Create a temporary auth token with the bastion CLI, then create the source DBMS_CLOUD credential named from `reference_remedy`. ADB does this as ADMIN. Non-ADB does this on the source database. If `expdp_dir_path` is filled, skip this step.
+   Runs only when `expdp_dir_path` is empty. Create a temporary auth token with the bastion CLI, then create the source DBMS_CLOUD credential named from `reference_remedy`. ADB does this as ADMIN. Non-ADB does this on the source database. If `expdp_dir_path` is filled, skip this step. A restart of step 7 also reruns this step, because the source auth token is deleted after a successful URI export.
 
 7. **Export**  
    Run `expdp` for `source_schemas` or `source_tables`. Non-ADB connects locally with OS authentication and `ORACLE_PDB_SID` set to `source_pdb`. Write the log to `/tmp/<reference_remedy>/` and print the full log in the Semaphore task output. If `expdp_dir_path` is filled, write the dump files to `<expdp_dir_path>/<reference_remedy>/`. If it is empty, write the dump files directly to the source bucket URI with the source credential. Fail the step if Data Pump reports errors.

@@ -258,7 +258,18 @@
       shell: |
         set -euo pipefail
         PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        python3 -c 'import sys; secret=sys.argv[1]; text=open(sys.argv[2]).read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS" "{{ workdir }}/impdp.par"
+        python3 - "$PASS" "{{ workdir }}/impdp.par" <<'PY'
+        import sys
+        secret, path = sys.argv[1], sys.argv[2]
+        text = open(path).read()
+        forms = []
+        if secret:
+            forms = [secret, secret.replace("\\", "\\\\").replace('"', '\\"'), secret.replace("\\", "\\\\")]
+        for form in sorted(set(forms), key=len, reverse=True):
+            if form:
+                text = text.replace(form, "********")
+        print(text, end="")
+        PY
       args:
         executable: /bin/bash
       register: impdp_par_adb
@@ -313,7 +324,10 @@
         src, dest, secret = sys.argv[1], sys.argv[2], sys.argv[3]
         text = open(src, errors="replace").read() if os.path.exists(src) else ""
         if secret:
-            text = text.replace(secret, "********")
+            forms = [secret, secret.replace("\\", "\\\\").replace('"', '\\"'), secret.replace("\\", "\\\\")]
+            for form in sorted(set(forms), key=len, reverse=True):
+                if form:
+                    text = text.replace(form, "********")
         open(dest, "w").write("==== impdp stdout ====\n" + text)
         PY
         rm -f "{{ workdir }}/target_adb_admin.pass"

@@ -33,7 +33,7 @@
         names = []
         for item in data:
             name = item.get("name") or ""
-            if name.endswith(".dmp") and (name.startswith(prefix) or prefix in name):
+            if name.endswith(".dmp") and name.startswith(prefix):
                 names.append(name)
         if not names:
             raise SystemExit("no dump objects found in source bucket")

@@ -104,7 +104,7 @@
               cat <<SQL
         select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
-               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')) or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
         select 'SRCTS|' || tablespace_name
         from dba_segments
@@ -114,6 +114,11 @@
             segment_name=upper('${TAB}')
             or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}'))
             or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+            or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+            or segment_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))
+            or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')))
+            or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')))
+            or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')))
           )
         group by tablespace_name;
         SQL
@@ -174,7 +179,7 @@
               cat <<SQL
         select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
-               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')) or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
         select 'SRCTS|' || tablespace_name
         from dba_segments
@@ -184,6 +189,11 @@
             segment_name=upper('${TAB}')
             or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}'))
             or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+            or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+            or segment_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}'))
+            or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')))
+            or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')))
+            or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name in (select table_name from dba_nested_tables where owner=upper('${OWNER}') and parent_table_name=upper('${TAB}')))
           )
         group by tablespace_name;
         SQL

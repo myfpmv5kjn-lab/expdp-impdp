@@ -160,6 +160,42 @@
         - source_type == 'adb'
         - use_expdp_dir | bool
 
+    - name: Validate non-ADB source host, CDB, and PDB
+      fail:
+        msg: >-
+          source_host, source_cdb, and source_pdb must be plain host and Oracle names.
+          Received source_host={{ source_host }} source_cdb={{ source_cdb }} source_pdb={{ source_pdb }}
+      when:
+        - source_type == 'nonadb'
+        - >-
+          source_host is not match('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+          or source_cdb is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+          or source_pdb is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+
+    - name: Validate non-ADB target host, CDB, and PDB
+      fail:
+        msg: >-
+          target_host, target_cdb, and target_pdb must be plain host and Oracle names.
+          Received target_host={{ target_host }} target_cdb={{ target_cdb }} target_pdb={{ target_pdb }}
+      when:
+        - target_type == 'nonadb'
+        - >-
+          target_host is not match('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+          or target_cdb is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+          or target_pdb is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+
+    - name: Validate expdp_dir_path
+      fail:
+        msg: >-
+          expdp_dir_path must be a filesystem or ASM path using letters, digits, and ._/+-
+          and must not contain ...
+          Received: {{ expdp_dir_path }}
+      when:
+        - use_expdp_dir | bool
+        - >-
+          expdp_dir_path is not match('^[+A-Za-z0-9_./-]+$')
+          or '..' in expdp_dir_path
+
     - name: Require either source_schemas or source_tables
       fail:
         msg: >-
@@ -237,6 +273,20 @@
         source_schema_list: "{{ source_schema_list | map('upper') | list }}"
         source_table_list: "{{ (source_table_list | default([])) | map('upper') | list }}"
 
+    - name: Reject duplicate source schemas
+      fail:
+        msg: "source_schemas contains duplicate names: {{ source_schema_list }}"
+      when:
+        - export_mode == 'schemas'
+        - source_schema_list | length != (source_schema_list | unique | list | length)
+
+    - name: Reject duplicate source tables
+      fail:
+        msg: "source_tables contains duplicate names: {{ source_table_list }}"
+      when:
+        - export_mode == 'tables'
+        - source_table_list | length != (source_table_list | unique | list | length)
+
     - name: Parse remap_schema when provided
       set_fact:
         remap_schema_list: >-
@@ -284,6 +334,13 @@
         - remap_schema_list | length > 0
         - item is not match('^[A-Z][A-Z0-9_$#]*$')
 
+    - name: Reject duplicate remap schemas
+      fail:
+        msg: "remap_schema contains duplicate names: {{ remap_schema_list }}"
+      when:
+        - remap_schema_list | length > 0
+        - remap_schema_list | length != (remap_schema_list | unique | list | length)
+
     - name: Enforce 1:1 remap_table parity with source_tables
       fail:
         msg: |
@@ -303,6 +360,13 @@
         - item.split('.') | length != 2
           or item.split('.')[0] is not match('^[A-Z][A-Z0-9_$#]*$')
           or item.split('.')[1] is not match('^[A-Z][A-Z0-9_$#]*$')
+
+    - name: Reject duplicate remap tables
+      fail:
+        msg: "remap_table contains duplicate names: {{ remap_table_list }}"
+      when:
+        - remap_table_list | length > 0
+        - remap_table_list | length != (remap_table_list | unique | list | length)
 
     - name: Default remap schema list to source names
       set_fact:
