@@ -24,6 +24,7 @@ Semaphore survey variables are the only runtime input.
 - `expdp_dir_path` is optional. Leave it empty to write the export dump files directly to the source bucket URI.
 - If `expdp_dir_path` is filled, `expdp` writes the dump files to that path. Example: `+DATA/datapump/`. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
 - When `expdp_dir_path` is filled, a separate step copies those dump files from that path to the source bucket, because import always reads from the bucket.
+- `source_compartment` and `target_compartment` are the compartment OCIDs used to create the buckets.
 
 ## Survey variables
 
@@ -33,6 +34,7 @@ Semaphore survey variables are the only runtime input.
 | `oci_cli_config_file` | always | Default: `/tmp/ocicli/ociconfig.cfg`. Existing OCI CLI config file on the bastion. |
 | `oci_cli_profile` | always | Default: `PAUL`. Profile name inside that config file. |
 | `source_region` | always | `DUB1`, `DUB2`, `MIL1`, `MIL2`, `RAT1`, or `RAT2`. Used for bastion and bucket. |
+| `source_compartment` | always | Source compartment OCID. Used to create the source bucket. |
 | `source_adb_connect_string` | ADB | Wallet alias only. Example: `PDBSRC_high`, `PDBSRC_medium`, or `PDBSRC_low`. Leave empty for non-ADB. |
 | `source_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. |
 | `source_host` | non-ADB | DB node1 host. Leave empty for ADB. |
@@ -42,6 +44,7 @@ Semaphore survey variables are the only runtime input.
 | `source_schemas` | one of schemas/tables | Full schemas, comma-separated. Example: `SCHEMA1, SCHEMA2` |
 | `source_tables` | one of schemas/tables | Example: `SCHEMA1.TABLE1, SCHEMA2.TABLE1, SCHEMA2.TABLE2` |
 | `target_region` | always | Same region codes as source. |
+| `target_compartment` | always | Target compartment OCID. Used to create the target bucket on a cross-region run. |
 | `target_adb_connect_string` | ADB | Wallet alias only. Example: `PDBTGT_high`, `PDBTGT_medium`, or `PDBTGT_low`. Leave empty for non-ADB. |
 | `target_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. |
 | `target_host` | non-ADB | DB node1 host. Leave empty for ADB. |
@@ -60,6 +63,7 @@ reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = DUB1
+source_compartment         = ocid1.compartment.oc1..source
 source_adb_connect_string  = PDBSRC_high
 source_adb_admin_pass      = ********
 source_host                =
@@ -69,6 +73,7 @@ expdp_dir_path             =
 source_schemas             = SCHEMA1, SCHEMA2
 source_tables              =
 target_region              = MIL1
+target_compartment         = ocid1.compartment.oc1..target
 target_adb_connect_string  =
 target_adb_admin_pass      =
 target_host                = target-exa-node1
@@ -86,6 +91,7 @@ reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = DUB1
+source_compartment         = ocid1.compartment.oc1..source
 source_adb_connect_string  =
 source_adb_admin_pass      =
 source_host                = source-exa-node1
@@ -95,6 +101,7 @@ expdp_dir_path             = +DATA/datapump/
 source_schemas             =
 source_tables              = SCHEMA1.TABLE1, SCHEMA2.TABLE2
 target_region              = MIL1
+target_compartment         = ocid1.compartment.oc1..target
 target_adb_connect_string  = PDBTGT_high
 target_adb_admin_pass      = ********
 target_host                =
@@ -112,6 +119,7 @@ reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = DUB1
+source_compartment         = ocid1.compartment.oc1..source
 source_adb_connect_string  = PDBSRC_high
 source_adb_admin_pass      = ********
 source_host                =
@@ -121,6 +129,7 @@ expdp_dir_path             =
 source_schemas             = SCHEMA1, SCHEMA2
 source_tables              =
 target_region              = DUB2
+target_compartment         = ocid1.compartment.oc1..target
 target_adb_connect_string  = PDBTGT_high
 target_adb_admin_pass      = ********
 target_host                =
@@ -138,6 +147,7 @@ reference_remedy           = INC43523452345
 oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
 oci_cli_profile            = PAUL
 source_region              = MIL1
+source_compartment         = ocid1.compartment.oc1..source
 source_adb_connect_string  =
 source_adb_admin_pass      =
 source_host                = source-exa-node1
@@ -147,6 +157,7 @@ expdp_dir_path             = +DATA/datapump/
 source_schemas             =
 source_tables              = SCHEMA1.TABLE1, SCHEMA2.TABLE1, SCHEMA2.TABLE2
 target_region              = MIL1
+target_compartment         = ocid1.compartment.oc1..target
 target_adb_connect_string  =
 target_adb_admin_pass      =
 target_host                = target-exa-node1
@@ -174,7 +185,7 @@ Inventory build and survey validation run on every start, including a restart. A
    Log in to the target, confirm the PDB is open, confirm the destination objects are absent, validate remaps, and confirm there is enough free space for the import. If the target is non-ADB, confirm `DBMS_CLOUD` and the Object Store library are usable.
 
 5. **Bucket**  
-   Create or reuse the `reference_remedy` bucket. Cross-region runs also create the target bucket and the replication policy.
+   Create or reuse the `reference_remedy` bucket in `source_compartment`. Cross-region runs also create the target bucket in `target_compartment` and the replication policy.
 
 6. **Source Object Storage credential**  
    Create a temporary auth token and the source DBMS_CLOUD credential when export writes directly to the bucket URI.
