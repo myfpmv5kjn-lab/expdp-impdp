@@ -106,6 +106,12 @@
         where owner=upper('{{ t.split('.')[0] }}') and table_name=upper('{{ t.split('.')[1] }}');
         {% endfor %}
         {% endif %}
+        {% if remap_tablespace | length == 0 %}
+        {% for ts in source_tablespace_list %}
+        select 'TS|{{ ts }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
+        from dba_tablespaces where tablespace_name=upper('{{ ts }}');
+        {% endfor %}
+        {% endif %}
         {% if remap_tablespace | length > 0 %}
         select 'TABLESPACE|{{ remap_tablespace }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
         from dba_tablespaces where tablespace_name=upper('{{ remap_tablespace }}');
@@ -145,7 +151,7 @@
         set +e
         sqlplus -s -L /nolog <<EOF 2>&1 | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
         whenever sqlerror exit sql.sqlcode
-        set pages 0 lines 200 feedback off heading off verify off echo off
+        set pages 0 lines 200 feedback off heading off verify off echo off define off
         connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
         prompt PDB_OPEN
         select open_mode from v\$pdbs where name=(select sys_context('USERENV','CON_NAME') from dual);
@@ -163,6 +169,12 @@
         select 'TABLE|{{ t }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
         from dba_tables
         where owner=upper('{{ t.split('.')[0] }}') and table_name=upper('{{ t.split('.')[1] }}');
+        {% endfor %}
+        {% endif %}
+        {% if remap_tablespace | length == 0 %}
+        {% for ts in source_tablespace_list %}
+        select 'TS|{{ ts }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
+        from dba_tablespaces where tablespace_name=upper('{{ ts }}');
         {% endfor %}
         {% endif %}
         {% if remap_tablespace | length > 0 %}
@@ -227,6 +239,17 @@
       when:
         - remap_tablespace | length > 0
         - "'TABLESPACE|' ~ remap_tablespace ~ '|MISSING' in target_probe.stdout"
+
+    - name: Fail if a source tablespace is missing on the target
+      fail:
+        msg: |
+          A source tablespace does not exist on the target.
+          Set remap_tablespace, or create the missing tablespace.
+
+          {{ target_probe.stdout }}
+      when:
+        - remap_tablespace | length == 0
+        - (target_probe.stdout_lines | select('match', '^TS\\|.*\\|MISSING$') | list | length) > 0
 
     - name: Parse target free MB
       set_fact:

@@ -266,20 +266,18 @@
           --all \
           --output json)
         echo "$LIST" > "{{ workdir }}/replication_policies.json"
-        python3 - "{{ workdir }}/replication_policies.json" "$POLICY" "{{ target_oci_region }}" "$BUCKET" <<'PY'
+        python3 - "{{ workdir }}/replication_policies.json" <<'PY'
         import json, sys
-        path, name, dest_region, dest_bucket = sys.argv[1:5]
-        data = json.load(open(path)).get("data") or []
+        data = json.load(open(sys.argv[1])).get("data") or []
+        print("POLICY_COUNT=%d" % len(data))
         for item in data:
-            if str(item.get("name") or "") == name:
-                print("REUSE_POLICY=YES")
-                print("POLICY_ID=%s" % item.get("id"))
-                sys.exit(0)
-        print("REUSE_POLICY=NO")
+            print("POLICY=%s|%s|%s|%s" % (
+                item.get("name") or "",
+                item.get("id") or "",
+                item.get("destination-region-name") or item.get("destination_region_name") or "",
+                item.get("destination-bucket-name") or item.get("destination_bucket_name") or "",
+            ))
         PY
-        if grep -q 'REUSE_POLICY=YES' "{{ workdir }}/replication_check.txt" 2>/dev/null; then
-          true
-        fi
       args:
         executable: /bin/bash
       register: replication_list
@@ -293,22 +291,62 @@
     - name: Parse replication reuse
       shell: |
         set -euo pipefail
-        python3 - "{{ workdir }}/replication_policies.json" "{{ reference_remedy }}" <<'PY'
+        python3 - "{{ workdir }}/replication_policies.json" "{{ reference_remedy }}" "{{ target_oci_region }}" "{{ bucket_name }}" <<'PY'
         import json, sys
         data = json.load(open(sys.argv[1])).get("data") or []
-        name = sys.argv[2]
+        name, dest_region, dest_bucket = sys.argv[2], sys.argv[3], sys.argv[4]
+
+        def field(item, *names):
+            for key in names:
+                value = item.get(key)
+                if value not in (None, ""):
+                    return str(value)
+            return ""
+
         for item in data:
-            if str(item.get("name") or "") == name:
-                print("REUSE_POLICY=YES")
-                print("POLICY_ID=%s" % item.get("id"))
-                raise SystemExit(0)
+            if str(item.get("name") or "") != name:
+                continue
+            found_region = field(item, "destination-region-name", "destination_region_name", "destination-region", "destination_region")
+            found_bucket = field(item, "destination-bucket-name", "destination_bucket_name", "destination-bucket", "destination_bucket")
+            status = field(item, "status")
+            print("POLICY_ID=%s" % item.get("id"))
+            print("POLICY_DEST_REGION=%s" % found_region)
+            print("POLICY_DEST_BUCKET=%s" % found_bucket)
+            print("POLICY_STATUS=%s" % status)
+            if found_region != dest_region or found_bucket != dest_bucket:
+                print("REUSE_POLICY=MISMATCH")
+                raise SystemExit(2)
+            if status and status != "ACTIVE":
+                print("REUSE_POLICY=BAD_STATUS")
+                raise SystemExit(3)
+            print("REUSE_POLICY=YES")
+            raise SystemExit(0)
         print("REUSE_POLICY=NO")
         PY
       args:
         executable: /bin/bash
       register: replication_reuse
       changed_when: false
+      failed_when: false
       when: cross_region | bool
+
+    - name: Show replication reuse decision
+      debug:
+        var: replication_reuse.stdout_lines
+      when: cross_region | bool
+
+    - name: Fail if existing replication policy does not match this run
+      fail:
+        msg: |
+          Replication policy {{ reference_remedy }} exists but does not match
+          destination region {{ target_oci_region }} and bucket {{ bucket_name }},
+          or the policy is not ACTIVE.
+
+          {{ replication_reuse.stdout | default('') }}
+          {{ replication_reuse.stderr | default('') }}
+      when:
+        - cross_region | bool
+        - replication_reuse.rc | default(1) | int != 0
 
     - name: Create replication policy
       shell: |

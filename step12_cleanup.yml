@@ -73,7 +73,7 @@
         PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         set +e
         OUT=$(sqlplus -s -L /nolog <<EOF
-        set verify off echo off
+        set verify off echo off define off
         connect ADMIN/"${PASS}"@{{ source_adb_connect_string }}
         begin
           dbms_cloud.drop_credential('{{ credential_name }}');
@@ -169,7 +169,7 @@
         PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         set +e
         OUT=$(sqlplus -s -L /nolog <<EOF
-        set verify off echo off
+        set verify off echo off define off
         connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
         begin
           dbms_cloud.drop_credential('{{ credential_name }}');
@@ -245,9 +245,12 @@
         if not os.path.exists(path):
             raise SystemExit(0)
         data = json.load(open(path)).get("data") or []
+        ticket = sys.argv[2]
+        allowed = {ticket, ticket + "-SRC", ticket + "-TGT"}
         for item in data:
-            if str(item.get("description") or "") == sys.argv[2]:
-                print(item.get("id"))
+            token_id = str(item.get("id") or "")
+            if str(item.get("description") or "") in allowed and token_id.startswith("ocid1."):
+                print(token_id)
         PY
       args:
         executable: /bin/bash
@@ -277,8 +280,14 @@
         oci iam auth-token delete --user-id "$USER_OCID" --auth-token-id "{{ item }}" \
           --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" \
           --region "{{ source_oci_region }}" --force
-      loop: "{{ source_tokens_cleanup.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      loop: "{{ source_tokens_cleanup.stdout_lines | default([]) | map('trim') | select('match', '^ocid1\\.') | list }}"
+      register: source_token_delete_results
       failed_when: false
+
+    - name: Show source auth token delete results
+      debug:
+        var: source_token_delete_results.results
+      when: source_token_delete_results.results is defined
 
     - name: Delete replication policy
       shell: |
@@ -319,8 +328,16 @@
           --region "{{ source_oci_region }}" \
           --force
       loop: "{{ replication_ids.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      register: replication_delete_results
       when: cross_region | bool
       failed_when: false
+
+    - name: Show replication policy delete results
+      debug:
+        var: replication_delete_results.results
+      when:
+        - cross_region | bool
+        - replication_delete_results.results is defined
 
     - name: Delete source bucket objects and bucket
       shell: |
@@ -358,14 +375,28 @@
         oci os object delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" --name "{{ item }}" \
           --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force
       loop: "{{ source_cleanup_objects.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      register: source_object_delete_results
       failed_when: false
+
+    - name: Show source bucket object delete results
+      debug:
+        var: source_object_delete_results.results
+      when: source_object_delete_results.results is defined
 
     - name: Delete source bucket
       shell: |
         NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
         oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
           --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force
+      register: source_bucket_delete
       failed_when: false
+
+    - name: Show source bucket delete result
+      debug:
+        msg:
+          - "rc={{ source_bucket_delete.rc | default('') }}"
+          - "{{ source_bucket_delete.stdout | default('') }}"
+          - "{{ source_bucket_delete.stderr | default('') }}"
 
 - name: Delete target auth tokens and target bucket
   hosts: target_bastion
@@ -415,9 +446,12 @@
             data = json.load(open(path)).get("data") or []
         except Exception:
             data = []
+        ticket = sys.argv[2]
+        allowed = {ticket, ticket + "-SRC", ticket + "-TGT"}
         for item in data:
-            if str(item.get("description") or "") == sys.argv[2]:
-                print(item.get("id"))
+            token_id = str(item.get("id") or "")
+            if str(item.get("description") or "") in allowed and token_id.startswith("ocid1."):
+                print(token_id)
         PY
       args:
         executable: /bin/bash
@@ -447,8 +481,14 @@
         oci iam auth-token delete --user-id "$USER_OCID" --auth-token-id "{{ item }}" \
           --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" \
           --region "{{ target_oci_region }}" --force
-      loop: "{{ target_tokens_cleanup.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      loop: "{{ target_tokens_cleanup.stdout_lines | default([]) | map('trim') | select('match', '^ocid1\\.') | list }}"
+      register: target_token_delete_results
       failed_when: false
+
+    - name: Show target auth token delete results
+      debug:
+        var: target_token_delete_results.results
+      when: target_token_delete_results.results is defined
 
     - name: Delete target bucket objects
       shell: |
@@ -488,16 +528,33 @@
         oci os object delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" --name "{{ item }}" \
           --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force
       loop: "{{ target_cleanup_objects.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      register: target_object_delete_results
       when: cross_region | bool
       failed_when: false
+
+    - name: Show target bucket object delete results
+      debug:
+        var: target_object_delete_results.results
+      when:
+        - cross_region | bool
+        - target_object_delete_results.results is defined
 
     - name: Delete target bucket
       shell: |
         NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
         oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
           --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force
+      register: target_bucket_delete
       when: cross_region | bool
       failed_when: false
+
+    - name: Show target bucket delete result
+      debug:
+        msg:
+          - "rc={{ target_bucket_delete.rc | default('') }}"
+          - "{{ target_bucket_delete.stdout | default('') }}"
+          - "{{ target_bucket_delete.stderr | default('') }}"
+      when: cross_region | bool
 
 - name: Remove export directory and source workdir on non-ADB source
   hosts: source_db

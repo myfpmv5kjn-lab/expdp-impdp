@@ -221,8 +221,14 @@
         set -euo pipefail
         PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         umask 077
+        python3 - "{{ workdir }}/impdp.par" "$PASS" "{{ target_adb_connect_string }}" <<'PY'
+        import sys
+        path, password, alias = sys.argv[1:4]
+        def esc(value):
+            return value.replace("\\", "\\\\").replace('"', '\\"')
+        open(path, "w").write('userid=\\"%s\\"/\\"%s\\"@%s\n' % (esc("ADMIN"), esc(password), alias))
+        PY
         {
-          printf 'userid=ADMIN/%s@%s\n' "$PASS" "{{ target_adb_connect_string }}"
           {% if export_mode == 'schemas' %}
           printf 'schemas=%s\n' "{{ source_schema_list | join(',') }}"
           {% else %}
@@ -243,7 +249,7 @@
           {% if remap_tablespace | length > 0 %}
           printf 'remap_tablespace=%s\n' "%:{{ remap_tablespace }}"
           {% endif %}
-        } > "{{ workdir }}/impdp.par"
+        } >> "{{ workdir }}/impdp.par"
       args:
         executable: /bin/bash
       when: target_type == 'adb'
@@ -251,7 +257,8 @@
     - name: Show ADB import parameter file without the password
       shell: |
         set -euo pipefail
-        sed -E 's#^userid=ADMIN/.*@#userid=ADMIN/********@#' "{{ workdir }}/impdp.par"
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        python3 -c 'import sys; secret=sys.argv[1]; text=open(sys.argv[2]).read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS" "{{ workdir }}/impdp.par"
       args:
         executable: /bin/bash
       register: impdp_par_adb

@@ -19,7 +19,7 @@ Semaphore survey variables are the only runtime input.
 - The same config file path and profile must exist on every bastion that runs CLI commands. For a cross-region run, that is both the source bastion and the target bastion.
 - The `key_file` path inside the profile must be readable on those bastions.
 - `reference_remedy` is required and must be a Remedy ticket such as `INC43523452345`.
-- Temporary resources use that ticket as their name: buckets, replication policy, Object Storage credential, and auth token description.
+- Temporary resources use that ticket as their name: buckets, replication policy, and Object Storage credential. Source and target auth token descriptions are `<reference_remedy>-SRC` and `<reference_remedy>-TGT`.
 - Every working directory is `/tmp/<reference_remedy>/`. Example: `/tmp/INC43523452345/`.
 - `expdp_dir_path` is optional. Leave it empty to write the export dump files directly to the source bucket URI. Leave it empty for an ADB source.
 - If `expdp_dir_path` is filled, the job creates `<expdp_dir_path>/<reference_remedy>/` and an Oracle directory object for that path. Example: `+DATA/datapump/INC43523452345/`. `expdp` writes the dump files there. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
@@ -37,7 +37,7 @@ Semaphore survey variables are the only runtime input.
 | `source_region` | always | `DUB1`, `DUB2`, `MIL1`, `MIL2`, `RAT1`, or `RAT2`. Used for bastion and bucket. |
 | `source_compartment` | always | Source compartment OCID. Used to create the source bucket. |
 | `source_adb_connect_string` | ADB | Wallet alias only. Example: `PDBSRC_high`, `PDBSRC_medium`, or `PDBSRC_low`. Leave empty for non-ADB. |
-| `source_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. |
+| `source_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. Quotes are not allowed. `@`, `/`, and `&` are supported. |
 | `source_host` | non-ADB | DB node1 host. Leave empty for ADB. |
 | `source_cdb` | non-ADB | Source CDB instance1. Leave empty for ADB. |
 | `source_pdb` | non-ADB | Source PDB name. Leave empty for ADB. |
@@ -47,7 +47,7 @@ Semaphore survey variables are the only runtime input.
 | `target_region` | always | Same region codes as source. |
 | `target_compartment` | always | Target compartment OCID. Used to create the target bucket on a cross-region run. |
 | `target_adb_connect_string` | ADB | Wallet alias only. Example: `PDBTGT_high`, `PDBTGT_medium`, or `PDBTGT_low`. Leave empty for non-ADB. |
-| `target_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. |
+| `target_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. Quotes are not allowed. `@`, `/`, and `&` are supported. |
 | `target_host` | non-ADB | DB node1 host. Leave empty for ADB. |
 | `target_cdb` | non-ADB | Target CDB instance1. Leave empty for ADB. |
 | `target_pdb` | non-ADB | Target PDB name. Leave empty for ADB. |
@@ -207,7 +207,7 @@ Runs on every start, including a restart.
    Runs only when `expdp_dir_path` is filled. Otherwise skip this step. Copy the dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket. If that path is ASM, read the files on the source host first, then upload them.
 
 9. **Wait for replication**  
-   Cross-region only. Same-region runs skip this step. Wait until every dump file is present in the target bucket.
+   Record the dump object names in the source bucket when export wrote to the bucket URI. Cross-region runs then wait until every dump file is present in the target bucket. Same-region runs skip the wait and import from the source bucket.
 
 10. **Target Object Storage credential**  
     Required for ADB and non-ADB, because import reads from the bucket. Create a temporary auth token with the bastion CLI, then create the target DBMS_CLOUD credential named from `reference_remedy`.

@@ -104,7 +104,7 @@
               cat <<SQL
         select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
-               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
         select 'SRCTS|' || tablespace_name
         from dba_segments
@@ -147,8 +147,8 @@
         LIST={{ workdir }}/source_objects.txt
         {
           echo "whenever sqlerror exit sql.sqlcode"
-          echo "set pages 0 lines 200 feedback off heading off verify off echo off"
-          echo "connect ADMIN/\"${PASS}\"@{{ source_adb_connect_string }}"
+          echo "set pages 0 lines 200 feedback off heading off verify off echo off define off"
+          python3 -c 'import sys; print("connect ADMIN/\"%s\"@%s" % (sys.argv[1].replace("\"", "\"\""), sys.argv[2]))' "$PASS" "{{ source_adb_connect_string }}"
           echo "prompt PDB_OPEN"
           echo "select open_mode from v\$pdbs where name=(select sys_context('USERENV','CON_NAME') from dual);"
           echo "prompt OBJECT_PROBE_BEGIN"
@@ -174,7 +174,7 @@
               cat <<SQL
         select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
-               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')) or segment_name in (select index_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
         select 'SRCTS|' || tablespace_name
         from dba_segments

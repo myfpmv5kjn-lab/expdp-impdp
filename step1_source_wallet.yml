@@ -180,7 +180,7 @@
         set +e
         OUT=$(sqlplus -s -L /nolog <<EOF
         whenever sqlerror exit sql.sqlcode
-        set pages 0 feedback off heading off verify off echo off
+        set pages 0 feedback off heading off verify off echo off define off
         connect ADMIN/"${PASS}"@{{ source_adb_connect_string }}
         select 'ADMIN_OK' from dual;
         exit

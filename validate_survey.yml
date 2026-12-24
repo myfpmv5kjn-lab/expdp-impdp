@@ -103,6 +103,15 @@
         target_adb_any: "{{ (target_adb_connect_string | length > 0) or (target_adb_admin_pass | trim | length > 0) }}"
         target_nonadb_any: "{{ (target_host | length > 0) or (target_cdb | length > 0) or (target_pdb | length > 0) }}"
 
+    - name: Reject ADB passwords that contain quote characters
+      fail:
+        msg: >-
+          ADB ADMIN passwords cannot contain single or double quotes.
+          Received a quote character in source_adb_admin_pass or target_adb_admin_pass.
+      when: >-
+        (source_adb_admin_pass | length > 0 and ("'" in source_adb_admin_pass or '"' in source_adb_admin_pass))
+        or (target_adb_admin_pass | length > 0 and ("'" in target_adb_admin_pass or '"' in target_adb_admin_pass))
+
     - name: Reject source side that is both ADB and non-ADB or neither
       fail:
         msg: >-
@@ -138,6 +147,8 @@
         bucket_name: "{{ reference_remedy }}"
         credential_name: "{{ reference_remedy }}"
         directory_name: "{{ reference_remedy | upper }}"
+        source_token_description: "{{ reference_remedy }}-SRC"
+        target_token_description: "{{ reference_remedy }}-TGT"
         use_expdp_dir: "{{ expdp_dir_path | length > 0 }}"
 
     - name: Reject expdp_dir_path on an ADB source
@@ -442,6 +453,8 @@
         bucket_name: "{{ bucket_name }}"
         credential_name: "{{ credential_name }}"
         directory_name: "{{ directory_name }}"
+        source_token_description: "{{ source_token_description }}"
+        target_token_description: "{{ target_token_description }}"
         use_expdp_dir: "{{ use_expdp_dir }}"
         export_mode: "{{ export_mode }}"
         source_schema_list: "{{ source_schema_list }}"

@@ -20,6 +20,9 @@
     realm_domain: "{{ hostvars['localhost']['realm_domain'] }}"
     wallet_dir: "{{ hostvars['localhost']['workdir'] }}/source_wallet"
     source_adb_connect_string: "{{ hostvars['localhost']['source_adb_connect_string'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    source_token_description: "{{ hostvars['localhost']['source_token_description'] }}"
 
   tasks:
 
@@ -214,8 +217,15 @@
         set -euo pipefail
         PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         umask 077
+        python3 - "{{ workdir }}/expdp.par" "$PASS" "{{ source_adb_connect_string }}" <<'PY'
+        import sys
+        path, password, alias = sys.argv[1:4]
+        def esc(value):
+            return value.replace("\\", "\\\\").replace('"', '\\"')
+        lines = ['userid=\\"%s\\"/\\"%s\\"@%s' % (esc("ADMIN"), esc(password), alias)]
+        open(path, "w").write("\n".join(lines) + "\n")
+        PY
         {
-          printf 'userid=ADMIN/%s@%s\n' "$PASS" "{{ source_adb_connect_string }}"
           {% if export_mode == 'schemas' %}
           printf 'schemas=%s\n' "{{ source_schema_list | join(',') }}"
           {% else %}
@@ -223,7 +233,7 @@
           {% endif %}
           printf 'credential=%s\n' "{{ credential_name }}"
           printf 'dumpfile=%s\n' "{{ dump_uri_prefix | default('') }}_%U.dmp"
-        } > "{{ workdir }}/expdp.par"
+        } >> "{{ workdir }}/expdp.par"
       args:
         executable: /bin/bash
       when: source_type == 'adb'
@@ -231,7 +241,8 @@
     - name: Show ADB export parameter file without the password
       shell: |
         set -euo pipefail
-        sed -E 's#^userid=ADMIN/.*@#userid=ADMIN/********@#' "{{ workdir }}/expdp.par"
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        python3 -c 'import sys; secret=sys.argv[1]; text=open(sys.argv[2]).read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS" "{{ workdir }}/expdp.par"
       args:
         executable: /bin/bash
       register: expdp_par_adb
@@ -360,6 +371,53 @@
           REFERENCE_REMEDY={{ reference_remedy }}
           USE_EXPDP_DIR={{ use_expdp_dir }}
           DUMP_PREFIX={{ reference_remedy }}
+
+    - name: Delete source auth token after successful URI export
+      delegate_to: source_bastion
+      shell: |
+        set -euo pipefail
+        ID_FILE="{{ workdir }}/source_auth_token.id"
+        if [ ! -s "$ID_FILE" ]; then
+          echo "SOURCE_AUTH_TOKEN=ABSENT"
+          exit 0
+        fi
+        USER_OCID=$(python3 - "{{ oci_cli_config_file }}" "{{ oci_cli_profile }}" <<'PY'
+        import sys
+        cfg, profile = sys.argv[1], sys.argv[2]
+        current = None
+        user = None
+        with open(cfg) as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    current = line[1:-1]
+                    continue
+                if current == profile and line.lower().startswith("user"):
+                    user = line.split("=", 1)[1].strip()
+        if not user:
+            raise SystemExit("user OCID not found")
+        print(user)
+        PY
+        )
+        TOKEN_ID=$(cat "$ID_FILE")
+        oci iam auth-token delete \
+          --user-id "$USER_OCID" \
+          --auth-token-id "$TOKEN_ID" \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}" \
+          --force
+        rm -f "$ID_FILE"
+        echo "SOURCE_AUTH_TOKEN_DELETED=$TOKEN_ID"
+      args:
+        executable: /bin/bash
+      register: source_token_delete_after_export
+      when: not (use_expdp_dir | bool)
+
+    - name: Show source auth token delete after export
+      debug:
+        var: source_token_delete_after_export.stdout_lines
+      when: not (use_expdp_dir | bool)
 
     - name: Export completed
       debug:
