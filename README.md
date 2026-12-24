@@ -15,11 +15,16 @@ Semaphore survey variables are the only runtime input.
 - Source and target can be different types.
 - Fill either `source_schemas` or `source_tables`. Leave the other empty.
 - Leave unused side-specific fields empty.
+- The bastion OCI CLI is already configured. The job uses `oci_cli_config_file` and `oci_cli_profile` and does not create or rewrite that setup.
+- The same config file path and profile must exist on every bastion that runs CLI commands. For a cross-region run, that is both the source bastion and the target bastion.
+- The `key_file` path inside the profile must be readable on those bastions.
 
 ## Survey variables
 
 | Survey name | Fill when | Note |
 | --- | --- | --- |
+| `oci_cli_config_file` | always | Default: `/tmp/ocicli/ociconfig.cfg`. Existing OCI CLI config file on the bastion. |
+| `oci_cli_profile` | always | Default: `PAUL`. Profile name inside that config file. |
 | `source_region` | always | `DUB1`, `DUB2`, `MIL1`, `MIL2`, `RAT1`, or `RAT2`. Used for bastion and bucket. |
 | `source_adb_connect_string` | ADB | Wallet alias only. Example: `PDBSRC_high`, `PDBSRC_medium`, or `PDBSRC_low`. Leave empty for non-ADB. |
 | `source_adb_admin_pass` | ADB | ADMIN password. Secret. Leave empty for non-ADB. |
@@ -43,6 +48,8 @@ Semaphore survey variables are the only runtime input.
 ### ADB to Exadata, full schemas
 
 ```text
+oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
+oci_cli_profile            = PAUL
 source_region              = DUB1
 source_adb_connect_string  = PDBSRC_high
 source_adb_admin_pass      = ********
@@ -65,6 +72,8 @@ remap_tablespace           = DATA
 ### Exadata to ADB, selected tables
 
 ```text
+oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
+oci_cli_profile            = PAUL
 source_region              = DUB1
 source_adb_connect_string  =
 source_adb_admin_pass      =
@@ -87,6 +96,8 @@ remap_tablespace           =
 ### ADB to ADB, full schemas
 
 ```text
+oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
+oci_cli_profile            = PAUL
 source_region              = DUB1
 source_adb_connect_string  = PDBSRC_high
 source_adb_admin_pass      = ********
@@ -109,6 +120,8 @@ remap_tablespace           =
 ### Exadata to Exadata, selected tables
 
 ```text
+oci_cli_config_file        = /tmp/ocicli/ociconfig.cfg
+oci_cli_profile            = PAUL
 source_region              = MIL1
 source_adb_connect_string  =
 source_adb_admin_pass      =
@@ -157,6 +170,9 @@ Different regions:
 
 ADB work runs on the bastion for `source_region` / `target_region`.
 Bucket create, replicate, and delete also run from those bastions. The bastions already have OCI CLI configured.
+Every CLI call uses `--config-file` from `oci_cli_config_file` and `--profile` from `oci_cli_profile`.
+The job passes `--region` from the source or target region code, because one profile default region is not enough for a cross-region run.
+Namespace is read with `oci os ns get`. The user OCID for the temporary auth token is read from the profile.
 
 | Region | Bastion host | FQDN |
 | --- | --- | --- |
