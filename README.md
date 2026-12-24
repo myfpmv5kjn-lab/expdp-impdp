@@ -22,8 +22,8 @@ Semaphore survey variables are the only runtime input.
 - Temporary resources use that ticket as their name: buckets, replication policy, Object Storage credential, and auth token description.
 - Every working directory is `/tmp/<reference_remedy>/`. Example: `/tmp/INC43523452345/`.
 - `expdp_dir_path` is optional. Leave it empty to write the export dump files directly to the source bucket URI.
-- If `expdp_dir_path` is filled, `expdp` writes the dump files to that path. Example: `+DATA/datapump/`. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
-- When `expdp_dir_path` is filled, a separate step copies those dump files from that path to the source bucket, because import always reads from the bucket.
+- If `expdp_dir_path` is filled, the job creates `<expdp_dir_path>/<reference_remedy>/` and an Oracle directory object for that path. Example: `+DATA/datapump/INC43523452345/`. `expdp` writes the dump files there. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
+- When `expdp_dir_path` is filled, a separate step copies those dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket, because import always reads from the bucket.
 - `source_compartment` and `target_compartment` are the compartment OCIDs used to create the buckets.
 
 ## Survey variables
@@ -40,7 +40,7 @@ Semaphore survey variables are the only runtime input.
 | `source_host` | non-ADB | DB node1 host. Leave empty for ADB. |
 | `source_cdb` | non-ADB | Source CDB instance1. Leave empty for ADB. |
 | `source_pdb` | non-ADB | Source PDB name. Leave empty for ADB. |
-| `expdp_dir_path` | optional | Export dump directory. Example: `+DATA/datapump/`. If filled, `expdp` writes the dump files to this path. Leave empty to write the dump files directly to the source bucket URI. |
+| `expdp_dir_path` | optional | Export dump base directory. Example: `+DATA/datapump/`. If filled, the job creates `<expdp_dir_path>/<reference_remedy>/` and `expdp` writes the dump files there. Leave empty to write the dump files directly to the source bucket URI. |
 | `source_schemas` | one of schemas/tables | Full schemas, comma-separated. Example: `SCHEMA1, SCHEMA2` |
 | `source_tables` | one of schemas/tables | Example: `SCHEMA1.TABLE1, SCHEMA2.TABLE1, SCHEMA2.TABLE2` |
 | `target_region` | always | Same region codes as source. |
@@ -179,7 +179,7 @@ Inventory build and survey validation run on every start, including a restart. A
    ADB only. Download the target wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection.
 
 3. **Source precheck**  
-   Log in to the source, confirm the PDB is open, and confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm that path exists and has space for the dump files. If the source is non-ADB and `expdp_dir_path` is empty, confirm `DBMS_CLOUD` and the Object Store library are usable.
+   Log in to the source, confirm the PDB is open, and confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm the base path exists and has space, then create `<expdp_dir_path>/<reference_remedy>/` and the Oracle directory object for that path. If the source is non-ADB and `expdp_dir_path` is empty, confirm `DBMS_CLOUD` and the Object Store library are usable.
 
 4. **Target precheck**  
    Log in to the target, confirm the PDB is open, confirm the destination objects are absent, validate remaps, and confirm there is enough free space for the import. If the target is non-ADB, confirm `DBMS_CLOUD` and the Object Store library are usable.
@@ -191,10 +191,10 @@ Inventory build and survey validation run on every start, including a restart. A
    Create a temporary auth token and the source DBMS_CLOUD credential when export writes directly to the bucket URI.
 
 7. **Export**  
-   Run `expdp`. If `expdp_dir_path` is filled, write the dump files to that path. If it is empty, write the dump files directly to the source bucket URI. Fail the step if Data Pump reports errors.
+   Run `expdp`. If `expdp_dir_path` is filled, write the dump files to `<expdp_dir_path>/<reference_remedy>/`. If it is empty, write the dump files directly to the source bucket URI. Fail the step if Data Pump reports errors.
 
 8. **Copy export files to bucket**  
-   Runs only when `expdp_dir_path` is filled. Copy the dump files from that path to the source bucket.
+   Runs only when `expdp_dir_path` is filled. Copy the dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket.
 
 9. **Wait for replication**  
    Cross-region only. Wait until the dump files are in the target bucket.
@@ -206,7 +206,7 @@ Inventory build and survey validation run on every start, including a restart. A
     Run `impdp` from the bucket with the remaps. Same-region runs read the source bucket. Cross-region runs read the target bucket. Fail the step if Data Pump reports errors.
 
 12. **Cleanup**  
-    Drop temporary credentials and auth tokens. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete the dump files from that path.
+    Drop temporary credentials and auth tokens. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete `<expdp_dir_path>/<reference_remedy>/` and its Oracle directory object.
 
 ## Bastion routing
 
