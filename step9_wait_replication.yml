@@ -1,0 +1,137 @@
+---
+- name: Record dump objects after URI export
+  hosts: source_bastion
+  gather_facts: false
+  tags: [step9]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    source_oci_region: "{{ hostvars['localhost']['source_oci_region'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+
+  tasks:
+
+    - name: List source bucket dump objects when export wrote to the URI
+      shell: |
+        set -euo pipefail
+        NS=$(awk -F= '/^SOURCE_NAMESPACE=/{print $2}' "{{ workdir }}/bucket.txt")
+        oci os object list \
+          --namespace-name "$NS" \
+          --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}" \
+          --all --output json > "{{ workdir }}/source_objects.json"
+        python3 - "{{ workdir }}/source_objects.json" "{{ reference_remedy }}" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1])).get("data") or []
+        prefix = sys.argv[2]
+        names = []
+        for item in data:
+            name = item.get("name") or ""
+            if name.endswith(".dmp") and (name.startswith(prefix) or prefix in name):
+                names.append(name)
+        if not names:
+            raise SystemExit("no dump objects found in source bucket")
+        print("\n".join(sorted(names)))
+        PY
+      args:
+        executable: /bin/bash
+      register: listed_dumps
+      changed_when: false
+      when: not (use_expdp_dir | bool)
+
+    - name: Persist dump object list from URI export
+      copy:
+        dest: "{{ workdir }}/dump_objects.txt"
+        mode: "0644"
+        content: "{{ listed_dumps.stdout }}\n"
+      when: not (use_expdp_dir | bool)
+
+    - name: Copy dump object list to target bastion
+      delegate_to: target_bastion
+      copy:
+        dest: "{{ workdir }}/dump_objects.txt"
+        mode: "0644"
+        content: "{{ listed_dumps.stdout }}\n"
+      when: not (use_expdp_dir | bool)
+
+- name: Wait for replication
+  hosts: target_bastion
+  gather_facts: false
+  tags: [step9]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    target_oci_region: "{{ hostvars['localhost']['target_oci_region'] }}"
+
+  tasks:
+
+    - name: Skip wait on same-region runs
+      debug:
+        msg: "Step 9 skipped: same-region import reads the source bucket."
+      when: not (cross_region | bool)
+
+    - name: Read expected dump objects
+      slurp:
+        src: "{{ workdir }}/dump_objects.txt"
+      register: dump_objects
+      when: cross_region | bool
+
+    - name: Fail if dump object list is missing
+      fail:
+        msg: "Missing {{ workdir }}/dump_objects.txt. Run step 7 and step 8 first."
+      when:
+        - cross_region | bool
+        - dump_objects.content is not defined
+
+    - name: Wait until every dump file is present in the target bucket
+      shell: |
+        set -euo pipefail
+        NS=$(awk -F= '/^TARGET_NAMESPACE=/{print $2}' "{{ workdir }}/target_bucket.txt")
+        EXPECTED="{{ workdir }}/dump_objects.txt"
+        for i in $(seq 1 60); do
+          missing=0
+          while IFS= read -r OBJ || [ -n "$OBJ" ]; do
+            OBJ=$(echo "$OBJ" | xargs)
+            [ -z "$OBJ" ] && continue
+            if ! oci os object head \
+                 --namespace-name "$NS" \
+                 --bucket-name "{{ bucket_name }}" \
+                 --name "$OBJ" \
+                 --config-file "{{ oci_cli_config_file }}" \
+                 --profile "{{ oci_cli_profile }}" \
+                 --region "{{ target_oci_region }}" >/dev/null 2>&1; then
+              missing=1
+              echo "WAITING missing=$OBJ attempt=$i"
+            fi
+          done < "$EXPECTED"
+          if [ "$missing" -eq 0 ]; then
+            echo "REPLICATION_OK"
+            exit 0
+          fi
+          sleep 20
+        done
+        echo "Timed out waiting for dump files in target bucket {{ bucket_name }}"
+        exit 1
+      args:
+        executable: /bin/bash
+      register: wait_replication
+      when: cross_region | bool
+
+    - name: Show replication wait
+      debug:
+        var: wait_replication.stdout_lines
+      when: cross_region | bool
+
+    - name: Replication wait completed
+      debug:
+        msg: "Every dump file is present in target bucket {{ bucket_name }}"
+      when: cross_region | bool

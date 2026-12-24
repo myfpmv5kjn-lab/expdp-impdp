@@ -1,0 +1,202 @@
+---
+- name: Target wallet
+  hosts: target_bastion
+  gather_facts: false
+  tags: [step2]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    target_type: "{{ hostvars['localhost']['target_type'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    target_oci_region: "{{ hostvars['localhost']['target_oci_region'] }}"
+    target_compartment: "{{ hostvars['localhost']['target_compartment'] }}"
+    target_adb_connect_string: "{{ hostvars['localhost']['target_adb_connect_string'] }}"
+    target_adb_pdb_name: "{{ hostvars['localhost']['target_adb_pdb_name'] }}"
+    wallet_dir: "{{ hostvars['localhost']['workdir'] }}/target_wallet"
+
+  tasks:
+
+    - name: Skip target wallet for non-ADB
+      debug:
+        msg: "Step 2 skipped: target is non-ADB. No wallet is required."
+      when: target_type != 'adb'
+
+    - name: Check OCI CLI config file
+      stat:
+        path: "{{ oci_cli_config_file }}"
+      register: oci_cfg
+      when: target_type == 'adb'
+
+    - name: Fail if OCI CLI config file is missing
+      fail:
+        msg: "OCI CLI config file not found on target bastion: {{ oci_cli_config_file }}"
+      when:
+        - target_type == 'adb'
+        - not (oci_cfg.stat.exists | default(false))
+
+    - name: Find target Autonomous Database in target_compartment
+      shell: |
+        set -euo pipefail
+        CFG="{{ oci_cli_config_file }}"
+        PROFILE="{{ oci_cli_profile }}"
+        REGION="{{ target_oci_region }}"
+        COMP="{{ target_compartment }}"
+        PDB="{{ target_adb_pdb_name }}"
+        OUT="{{ workdir }}/target_adb_list.json"
+        oci db autonomous-database list \
+          --compartment-id "$COMP" \
+          --config-file "$CFG" \
+          --profile "$PROFILE" \
+          --region "$REGION" \
+          --all \
+          --output json > "$OUT"
+        python3 - "$OUT" "$PDB" <<'PY'
+        import json, sys
+        path, pdb = sys.argv[1], sys.argv[2].upper()
+        data = json.load(open(path)).get("data") or []
+        matches = []
+        for item in data:
+            db_name = str(item.get("db-name") or item.get("db_name") or "").upper()
+            display = str(item.get("display-name") or item.get("display_name") or "").upper()
+            state = str(item.get("lifecycle-state") or item.get("lifecycle_state") or "")
+            if db_name == pdb or display == pdb:
+                matches.append((item.get("id"), db_name, display, state))
+        if len(matches) == 0:
+            print("MATCH_COUNT=0")
+            sys.exit(0)
+        if len(matches) > 1:
+            print("MATCH_COUNT=%d" % len(matches))
+            for m in matches:
+                print("MATCH=%s|%s|%s|%s" % m)
+            sys.exit(0)
+        print("MATCH_COUNT=1")
+        print("ADB_OCID=%s" % matches[0][0])
+        print("ADB_DB_NAME=%s" % matches[0][1])
+        print("ADB_STATE=%s" % matches[0][3])
+        PY
+      args:
+        executable: /bin/bash
+      register: target_adb_find
+      changed_when: false
+      when: target_type == 'adb'
+
+    - name: Show target ADB lookup
+      debug:
+        var: target_adb_find.stdout_lines
+      when: target_type == 'adb'
+
+    - name: Fail if target Autonomous Database was not found uniquely
+      fail:
+        msg: |
+          Could not find exactly one Autonomous Database named {{ target_adb_pdb_name }}
+          in target_compartment {{ target_compartment }}.
+
+          {{ target_adb_find.stdout }}
+          {{ target_adb_find.stderr }}
+      when:
+        - target_type == 'adb'
+        - (target_adb_find.stdout | regex_search('MATCH_COUNT=([0-9]+)', '\\1') | first | default('0') | int) != 1
+
+    - name: Set target ADB OCID
+      set_fact:
+        target_adb_ocid: "{{ target_adb_find.stdout | regex_search('ADB_OCID=([^\\n]+)', '\\1') | first | trim }}"
+      when: target_type == 'adb'
+
+    - name: Reuse leftover target wallet when the alias is already present
+      shell: |
+        set -euo pipefail
+        if [ -f "{{ wallet_dir }}/tnsnames.ora" ] && grep -qi "{{ target_adb_connect_string }}" "{{ wallet_dir }}/tnsnames.ora"; then
+          echo "REUSE_WALLET=YES"
+        else
+          echo "REUSE_WALLET=NO"
+        fi
+      args:
+        executable: /bin/bash
+      register: target_wallet_reuse
+      changed_when: false
+      when: target_type == 'adb'
+
+    - name: Download target wallet
+      shell: |
+        set -euo pipefail
+        mkdir -p "{{ wallet_dir }}"
+        PASS_FILE="{{ workdir }}/target_wallet.pass"
+        if [ ! -s "$PASS_FILE" ]; then
+          echo "Wp$(openssl rand -hex 8)9" > "$PASS_FILE"
+          chmod 600 "$PASS_FILE"
+        fi
+        WALLET_PASS=$(cat "$PASS_FILE")
+        rm -f "{{ workdir }}/target_wallet.zip"
+        oci db autonomous-database generate-wallet \
+          --autonomous-database-id "{{ target_adb_ocid }}" \
+          --file "{{ workdir }}/target_wallet.zip" \
+          --password "$WALLET_PASS" \
+          --generate-type SINGLE \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ target_oci_region }}"
+        rm -rf "{{ wallet_dir }}"
+        mkdir -p "{{ wallet_dir }}"
+        unzip -o "{{ workdir }}/target_wallet.zip" -d "{{ wallet_dir }}"
+        rm -f "{{ workdir }}/target_wallet.zip"
+        test -f "{{ wallet_dir }}/tnsnames.ora"
+        grep -qi "{{ target_adb_connect_string }}" "{{ wallet_dir }}/tnsnames.ora"
+      args:
+        executable: /bin/bash
+      when:
+        - target_type == 'adb'
+        - "'REUSE_WALLET=NO' in target_wallet_reuse.stdout"
+
+    - name: Confirm reused target wallet
+      debug:
+        msg: "Reusing leftover target wallet in {{ wallet_dir }}"
+      when:
+        - target_type == 'adb'
+        - "'REUSE_WALLET=YES' in (target_wallet_reuse.stdout | default(''))"
+
+    - name: Test target ADMIN connection
+      shell: |
+        set -euo pipefail
+        export TNS_ADMIN="{{ wallet_dir }}"
+        PASS=$(cat <<'PWD'
+        {{ hostvars['localhost']['target_adb_admin_pass'] }}
+        PWD
+        )
+        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        sqlplus -s -L /nolog <<EOF
+        whenever sqlerror exit sql.sqlcode
+        set pages 0 feedback off heading off verify off
+        connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
+        select 'ADMIN_OK' from dual;
+        exit
+        EOF
+      args:
+        executable: /bin/bash
+      register: target_admin_test
+      no_log: true
+      when: target_type == 'adb'
+
+    - name: Fail if target ADMIN connection failed
+      fail:
+        msg: "Target ADMIN connection failed for {{ target_adb_connect_string }}"
+      when:
+        - target_type == 'adb'
+        - target_admin_test.rc != 0 or ('ADMIN_OK' not in (target_admin_test.stdout | default('')))
+
+    - name: Persist target wallet metadata
+      copy:
+        dest: "{{ workdir }}/target_wallet.txt"
+        mode: "0644"
+        content: |
+          TARGET_ADB_OCID={{ target_adb_ocid }}
+          TARGET_ADB_PDB={{ target_adb_pdb_name }}
+          TARGET_CONNECT={{ target_adb_connect_string }}
+          WALLET_DIR={{ wallet_dir }}
+      when: target_type == 'adb'
+
+    - name: Target wallet ready
+      debug:
+        msg:
+          - "Target ADB {{ target_adb_pdb_name }} wallet is in {{ wallet_dir }}"
+          - "ADMIN connection succeeded"
+      when: target_type == 'adb'

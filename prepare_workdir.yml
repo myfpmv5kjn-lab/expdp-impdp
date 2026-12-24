@@ -1,0 +1,108 @@
+---
+- name: Create working directory on source bastion
+  hosts: source_bastion
+  gather_facts: false
+  tags: [always]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+
+  tasks:
+    - name: Create source bastion working directory
+      file:
+        path: "{{ workdir }}"
+        state: directory
+        mode: "0755"
+
+- name: Create working directory on target bastion
+  hosts: target_bastion
+  gather_facts: false
+  tags: [always]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+
+  tasks:
+    - name: Create target bastion working directory
+      file:
+        path: "{{ workdir }}"
+        state: directory
+        mode: "0755"
+
+- name: Create working directory on source host
+  hosts: source_db
+  gather_facts: false
+  tags: [always]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    source_type: "{{ hostvars['localhost']['source_type'] }}"
+
+  tasks:
+    - name: Create source working directory as oracle
+      become: true
+      file:
+        path: "{{ workdir }}"
+        state: directory
+        owner: oracle
+        group: oinstall
+        mode: "0755"
+      when: source_type != 'adb'
+
+    - name: Create source working directory on bastion
+      file:
+        path: "{{ workdir }}"
+        state: directory
+        mode: "0755"
+      when: source_type == 'adb'
+
+- name: Create working directory on target host
+  hosts: target_db
+  gather_facts: false
+  tags: [always]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    target_type: "{{ hostvars['localhost']['target_type'] }}"
+
+  tasks:
+    - name: Create target working directory as oracle
+      become: true
+      file:
+        path: "{{ workdir }}"
+        state: directory
+        owner: oracle
+        group: oinstall
+        mode: "0755"
+      when: target_type != 'adb'
+
+    - name: Create target working directory on bastion
+      file:
+        path: "{{ workdir }}"
+        state: directory
+        mode: "0755"
+      when: target_type == 'adb'
+
+- name: Persist parsed survey on work hosts
+  hosts: source_db,target_db,source_bastion,target_bastion
+  gather_facts: false
+  tags: [always]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+
+  tasks:
+    - name: Write survey metadata for restart
+      become: true
+      copy:
+        dest: "{{ workdir }}/survey.txt"
+        mode: "0644"
+        content: |
+          REFERENCE_REMEDY={{ hostvars['localhost']['reference_remedy'] }}
+          SOURCE_TYPE={{ hostvars['localhost']['source_type'] }}
+          TARGET_TYPE={{ hostvars['localhost']['target_type'] }}
+          SOURCE_REGION={{ hostvars['localhost']['source_region'] }}
+          TARGET_REGION={{ hostvars['localhost']['target_region'] }}
+          SOURCE_OCI_REGION={{ hostvars['localhost']['source_oci_region'] }}
+          TARGET_OCI_REGION={{ hostvars['localhost']['target_oci_region'] }}
+          CROSS_REGION={{ hostvars['localhost']['cross_region'] }}
+          EXPORT_MODE={{ hostvars['localhost']['export_mode'] }}
+          USE_EXPDP_DIR={{ hostvars['localhost']['use_expdp_dir'] }}
+          EXPDP_FULL_PATH={{ hostvars['localhost']['expdp_full_path'] }}
+          BUCKET_NAME={{ hostvars['localhost']['bucket_name'] }}
+          CREDENTIAL_NAME={{ hostvars['localhost']['credential_name'] }}

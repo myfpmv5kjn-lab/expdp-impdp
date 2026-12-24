@@ -1,0 +1,247 @@
+---
+- name: Import
+  hosts: target_db
+  gather_facts: false
+  tags: [step11]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    target_type: "{{ hostvars['localhost']['target_type'] }}"
+    target_cdb: "{{ hostvars['localhost']['target_cdb'] }}"
+    target_pdb: "{{ hostvars['localhost']['target_pdb'] }}"
+    export_mode: "{{ hostvars['localhost']['export_mode'] }}"
+    source_schema_list: "{{ hostvars['localhost']['source_schema_list'] }}"
+    source_table_list: "{{ hostvars['localhost']['source_table_list'] }}"
+    schema_remap_pairs: "{{ hostvars['localhost']['schema_remap_pairs'] }}"
+    remap_schema_list: "{{ hostvars['localhost']['remap_schema_list'] }}"
+    remap_table_list: "{{ hostvars['localhost']['remap_table_list'] }}"
+    effective_remap_table_list: "{{ hostvars['localhost']['effective_remap_table_list'] }}"
+    remap_tablespace: "{{ hostvars['localhost']['remap_tablespace'] }}"
+    credential_name: "{{ hostvars['localhost']['credential_name'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+    source_oci_region: "{{ hostvars['localhost']['source_oci_region'] }}"
+    target_oci_region: "{{ hostvars['localhost']['target_oci_region'] }}"
+    realm_domain: "{{ hostvars['localhost']['realm_domain'] }}"
+    directory_name: "{{ hostvars['localhost']['directory_name'] }}"
+    wallet_dir: "{{ hostvars['localhost']['workdir'] }}/target_wallet"
+    target_adb_connect_string: "{{ hostvars['localhost']['target_adb_connect_string'] }}"
+
+  tasks:
+
+    - name: Read dump object list
+      slurp:
+        src: "{{ workdir }}/dump_objects.txt"
+      register: dump_objects
+      delegate_to: "{{ 'target_bastion' if cross_region | bool else 'source_bastion' }}"
+
+    - name: Fail if dump object list is missing
+      fail:
+        msg: "Missing dump_objects.txt. Run step 7, and step 8 when expdp_dir_path is filled."
+      when: dump_objects.content is not defined
+
+    - name: Set dump object names
+      set_fact:
+        dump_object_list: >-
+          {{
+            (dump_objects.content | b64decode).splitlines()
+            | map('trim')
+            | reject('equalto', '')
+            | list
+          }}
+
+    - name: Read namespace for the import bucket
+      slurp:
+        src: "{{ workdir }}/{{ 'target_bucket.txt' if cross_region | bool else 'bucket.txt' }}"
+      register: ns_meta
+      delegate_to: "{{ 'target_bastion' if cross_region | bool else 'source_bastion' }}"
+
+    - name: Set import URI prefix
+      set_fact:
+        import_region: "{{ target_oci_region if cross_region | bool else source_oci_region }}"
+        import_namespace: >-
+          {{
+            (ns_meta.content | b64decode | regex_search('TARGET_NAMESPACE=([^\\n]+)', '\\1') | first | trim)
+            if cross_region | bool
+            else (ns_meta.content | b64decode | regex_search('SOURCE_NAMESPACE=([^\\n]+)', '\\1') | first | trim)
+          }}
+
+    - name: Build dumpfile URI list
+      set_fact:
+        dumpfile_uris: >-
+          {{
+            dump_object_list
+            | map('regex_replace', '^(.*)$', 'https://objectstorage.' ~ import_region ~ '.' ~ realm_domain ~ '/n/' ~ import_namespace ~ '/b/' ~ bucket_name ~ '/o/\\1')
+            | list
+          }}
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ target_cdb }}:" /etc/oratab | cut -d: -f2
+      register: oh
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Discover target PDB service name
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ target_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        set pages 0 feedback off heading off verify off
+        select name from v\$active_services
+        where upper(pdb)=upper('{{ target_pdb }}')
+          and name not like 'SYS$%'
+        order by case when upper(name)=upper('{{ target_pdb }}') then 0 else 1 end, name
+        fetch first 1 rows only;
+        exit
+        EOF
+      register: target_service
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Create workdir directory object for import log
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ target_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        whenever sqlerror exit sql.sqlcode
+        alter session set container={{ target_pdb }};
+        create or replace directory {{ directory_name }} as '{{ workdir }}';
+        grant read, write on directory {{ directory_name }} to public;
+        exit
+        EOF
+      when: target_type != 'adb'
+
+    - name: Write import parameter file for non-ADB
+      become: true
+      become_user: oracle
+      copy:
+        dest: "{{ workdir }}/impdp.par"
+        mode: "0600"
+        content: |
+          {% if export_mode == 'schemas' %}
+          schemas={{ source_schema_list | join(',') }}
+          {% else %}
+          tables={{ source_table_list | join(',') }}
+          {% endif %}
+          credential={{ credential_name }}
+          dumpfile={{ dumpfile_uris | join(',') }}
+          directory={{ directory_name }}
+          logfile=impdp.log
+          {% if remap_schema_list | length > 0 %}
+          {% for src, dst in schema_remap_pairs.items() %}
+          remap_schema={{ src }}:{{ dst }}
+          {% endfor %}
+          {% endif %}
+          {% if remap_table_list | length > 0 %}
+          {% for src, dst in (source_table_list | zip(effective_remap_table_list) | list) %}
+          remap_table={{ src }}:{{ dst }}
+          {% endfor %}
+          {% endif %}
+          {% if remap_tablespace | length > 0 %}
+          remap_tablespace=%:{{ remap_tablespace }}
+          {% endif %}
+      when: target_type != 'adb'
+
+    - name: Run impdp on non-ADB target
+      become: true
+      become_user: oracle
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID={{ target_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        LOG={{ workdir }}/impdp.log
+        rm -f "$LOG"
+        SERVICE={{ target_service.stdout | trim }}
+        impdp userid=\"/ as sysdba\"@${SERVICE} parfile={{ workdir }}/impdp.par > "$LOG" 2>&1
+        RC=$?
+        cat "$LOG"
+        if [ $RC -ne 0 ]; then
+          exit $RC
+        fi
+        grep -qi "successfully completed" "$LOG"
+      args:
+        executable: /bin/bash
+      register: impdp_nonadb
+      when: target_type != 'adb'
+
+    - name: Write import parameter file for ADB
+      copy:
+        dest: "{{ workdir }}/impdp.par"
+        mode: "0600"
+        content: |
+          userid=ADMIN/{{ hostvars['localhost']['target_adb_admin_pass'] }}@{{ target_adb_connect_string }}
+          {% if export_mode == 'schemas' %}
+          schemas={{ source_schema_list | join(',') }}
+          {% else %}
+          tables={{ source_table_list | join(',') }}
+          {% endif %}
+          credential={{ credential_name }}
+          dumpfile={{ dumpfile_uris | join(',') }}
+          {% if remap_schema_list | length > 0 %}
+          {% for src, dst in schema_remap_pairs.items() %}
+          remap_schema={{ src }}:{{ dst }}
+          {% endfor %}
+          {% endif %}
+          {% if remap_table_list | length > 0 %}
+          {% for src, dst in (source_table_list | zip(effective_remap_table_list) | list) %}
+          remap_table={{ src }}:{{ dst }}
+          {% endfor %}
+          {% endif %}
+          {% if remap_tablespace | length > 0 %}
+          remap_tablespace=%:{{ remap_tablespace }}
+          {% endif %}
+      no_log: true
+      when: target_type == 'adb'
+
+    - name: Run impdp on ADB from the target bastion
+      shell: |
+        set -euo pipefail
+        export TNS_ADMIN="{{ wallet_dir }}"
+        LOG={{ workdir }}/impdp.log
+        rm -f "$LOG"
+        impdp parfile={{ workdir }}/impdp.par > "$LOG" 2>&1
+        RC=$?
+        cat "$LOG"
+        rm -f {{ workdir }}/impdp.par
+        if [ $RC -ne 0 ]; then
+          exit $RC
+        fi
+        grep -qi "successfully completed" "$LOG"
+      args:
+        executable: /bin/bash
+      register: impdp_adb
+      when: target_type == 'adb'
+
+    - name: Read import log
+      slurp:
+        src: "{{ workdir }}/impdp.log"
+      register: impdp_log
+
+    - name: Show import log
+      debug:
+        var: impdp_log.content | b64decode
+
+    - name: Fail if Data Pump reported errors
+      fail:
+        msg: |
+          impdp failed or reported errors.
+
+          {{ impdp_log.content | b64decode }}
+      when: >-
+        (target_type != 'adb' and impdp_nonadb.rc | default(1) | int != 0)
+        or (target_type == 'adb' and impdp_adb.rc | default(1) | int != 0)
+        or ('successfully completed' not in ((impdp_log.content | b64decode) | lower))
+
+    - name: Import completed
+      debug:
+        msg: "impdp completed. Log is {{ workdir }}/impdp.log"

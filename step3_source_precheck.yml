@@ -1,0 +1,380 @@
+---
+- name: Source precheck
+  hosts: source_db
+  gather_facts: false
+  tags: [step3]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    source_type: "{{ hostvars['localhost']['source_type'] }}"
+    source_cdb: "{{ hostvars['localhost']['source_cdb'] }}"
+    source_pdb: "{{ hostvars['localhost']['source_pdb'] }}"
+    export_mode: "{{ hostvars['localhost']['export_mode'] }}"
+    source_schema_list: "{{ hostvars['localhost']['source_schema_list'] }}"
+    source_table_list: "{{ hostvars['localhost']['source_table_list'] }}"
+    use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    expdp_dir_base: "{{ hostvars['localhost']['expdp_dir_base'] }}"
+    expdp_full_path: "{{ hostvars['localhost']['expdp_full_path'] }}"
+    expdp_is_asm: "{{ hostvars['localhost']['expdp_is_asm'] }}"
+    directory_name: "{{ hostvars['localhost']['directory_name'] }}"
+    wallet_dir: "{{ hostvars['localhost']['workdir'] }}/source_wallet"
+    source_adb_connect_string: "{{ hostvars['localhost']['source_adb_connect_string'] }}"
+
+  tasks:
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ source_cdb }}:" /etc/oratab | head -1 | cut -d: -f2
+      register: oh
+      changed_when: false
+      when: source_type != 'adb'
+
+    - name: Fail if source CDB missing
+      fail:
+        msg: "CDB {{ source_cdb }} not found in /etc/oratab"
+      when:
+        - source_type != 'adb'
+        - oh.stdout | trim == ""
+
+    - name: Confirm source wallet exists for ADB
+      stat:
+        path: "{{ wallet_dir }}/tnsnames.ora"
+      register: source_wallet_stat
+      when: source_type == 'adb'
+
+    - name: Fail if source wallet is missing
+      fail:
+        msg: "Source wallet missing at {{ wallet_dir }}. Run step 1 first."
+      when:
+        - source_type == 'adb'
+        - not (source_wallet_stat.stat.exists | default(false))
+
+    - name: Write requested object list
+      become: "{{ source_type != 'adb' }}"
+      copy:
+        dest: "{{ workdir }}/source_objects.txt"
+        mode: "0644"
+        content: |
+          {% if export_mode == 'schemas' %}
+          {% for s in source_schema_list %}
+          SCHEMA {{ s }}
+          {% endfor %}
+          {% else %}
+          {% for t in source_table_list %}
+          TABLE {{ t }}
+          {% endfor %}
+          {% endif %}
+
+    - name: Probe source PDB, objects, and size on non-ADB
+      become: true
+      become_user: oracle
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID={{ source_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        LIST={{ workdir }}/source_objects.txt
+        {
+          echo "whenever sqlerror exit sql.sqlcode"
+          echo "set pages 0 lines 200 feedback off heading off verify off"
+          echo "prompt PDB_OPEN"
+          echo "select open_mode from v\$pdbs where name=upper('{{ source_pdb }}');"
+          echo "alter session set container={{ source_pdb }};"
+          echo "prompt OBJECT_PROBE_BEGIN"
+          while IFS= read -r LINE || [ -n "$LINE" ]; do
+            LINE=$(echo "$LINE" | xargs)
+            [ -z "$LINE" ] && continue
+            KIND=${LINE%% *}
+            NAME=${LINE#* }
+            if [ "$KIND" = "SCHEMA" ]; then
+              cat <<SQL
+        select 'SCHEMA|' || upper('${NAME}') || '|' ||
+               case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${NAME}')),'0')
+        from dba_users where username=upper('${NAME}');
+        SQL
+            else
+              OWNER=${NAME%%.*}
+              TAB=${NAME#*.}
+              cat <<SQL
+        select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
+               case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and segment_name=upper('${TAB}')),'0')
+        from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
+        SQL
+            fi
+          done < "$LIST"
+          echo "prompt OBJECT_PROBE_END"
+          echo "prompt VERSION"
+          echo "select version from v\$instance;"
+          echo "exit"
+        } | sqlplus -s / as sysdba
+      args:
+        executable: /bin/bash
+      register: source_probe
+      changed_when: false
+      when: source_type != 'adb'
+
+    - name: Probe source PDB, objects, and size on ADB
+      shell: |
+        set -euo pipefail
+        export TNS_ADMIN="{{ wallet_dir }}"
+        PASS=$(cat <<'PWD'
+        {{ hostvars['localhost']['source_adb_admin_pass'] }}
+        PWD
+        )
+        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        LIST={{ workdir }}/source_objects.txt
+        {
+          echo "whenever sqlerror exit sql.sqlcode"
+          echo "set pages 0 lines 200 feedback off heading off verify off"
+          echo "connect ADMIN/\"${PASS}\"@{{ source_adb_connect_string }}"
+          echo "prompt PDB_OPEN"
+          echo "select open_mode from v\$pdbs where name=(select sys_context('USERENV','CON_NAME') from dual);"
+          echo "prompt OBJECT_PROBE_BEGIN"
+          while IFS= read -r LINE || [ -n "$LINE" ]; do
+            LINE=$(echo "$LINE" | xargs)
+            [ -z "$LINE" ] && continue
+            KIND=${LINE%% *}
+            NAME=${LINE#* }
+            if [ "$KIND" = "SCHEMA" ]; then
+              cat <<SQL
+        select 'SCHEMA|' || upper('${NAME}') || '|' ||
+               case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${NAME}')),'0')
+        from dba_users where username=upper('${NAME}');
+        SQL
+            else
+              OWNER=${NAME%%.*}
+              TAB=${NAME#*.}
+              cat <<SQL
+        select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
+               case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and segment_name=upper('${TAB}')),'0')
+        from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
+        SQL
+            fi
+          done < "$LIST"
+          echo "prompt OBJECT_PROBE_END"
+          echo "prompt VERSION"
+          echo "select version from v\$instance;"
+          echo "exit"
+        } | sqlplus -s -L /nolog
+      args:
+        executable: /bin/bash
+      register: source_probe
+      changed_when: false
+      when: source_type == 'adb'
+
+    - name: Show source probe output
+      debug:
+        var: source_probe.stdout_lines
+
+    - name: Fail if source PDB is not open
+      fail:
+        msg: |
+          Source PDB is not open.
+
+          {{ source_probe.stdout }}
+      when: "'READ WRITE' not in (source_probe.stdout | upper) and 'READ ONLY' not in (source_probe.stdout | upper)"
+
+    - name: Fail if a requested schema or table is missing
+      fail:
+        msg: |
+          One or more requested source schemas or tables are missing or cannot be exported.
+
+          {{ source_probe.stdout }}
+      when: "'|MISSING|' in source_probe.stdout"
+
+    - name: Record source size
+      set_fact:
+        source_size_mb: >-
+          {{
+            source_probe.stdout_lines
+            | select('match', '^(SCHEMA|TABLE)\\|')
+            | map('regex_replace', '^.*\\|([0-9]+)$', '\\1')
+            | map('int')
+            | sum
+          }}
+
+    - name: Persist source size on source host
+      become: "{{ source_type != 'adb' }}"
+      copy:
+        dest: "{{ workdir }}/source_size_mb.txt"
+        mode: "0644"
+        content: "{{ source_size_mb }}\n"
+
+    - name: Persist source size on target host
+      delegate_to: target_db
+      copy:
+        dest: "{{ workdir }}/source_size_mb.txt"
+        mode: "0644"
+        content: "{{ source_size_mb }}\n"
+
+    - name: Check expdp_dir_path base exists on filesystem
+      become: true
+      stat:
+        path: "{{ expdp_dir_base }}"
+      register: expdp_base_stat
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Fail if filesystem expdp_dir_path is missing
+      fail:
+        msg: "expdp_dir_path base does not exist: {{ expdp_dir_base }}"
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+        - not (expdp_base_stat.stat.exists | default(false))
+
+    - name: Check filesystem space for export directory
+      become: true
+      shell: df -Pm "{{ expdp_dir_base }}" | awk 'NR==2 {print $4}'
+      register: fs_free
+      changed_when: false
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Fail if filesystem export path has insufficient space
+      fail:
+        msg: |
+          Insufficient space on {{ expdp_dir_base }}
+          Required MB : {{ source_size_mb }}
+          Free MB     : {{ fs_free.stdout | trim }}
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+        - (fs_free.stdout | trim | int) < (source_size_mb | int)
+
+    - name: Create filesystem export directory
+      become: true
+      file:
+        path: "{{ expdp_full_path }}"
+        state: directory
+        owner: oracle
+        group: oinstall
+        mode: "0770"
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Check ASM export base and create directory
+      become: true
+      become_user: grid
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f1)
+        export ORACLE_HOME=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f2)
+        export PATH=$ORACLE_HOME/bin:$PATH
+        BASE="{{ expdp_dir_base }}"
+        FULL="{{ expdp_full_path }}"
+        DG=$(echo "$BASE" | sed 's#^+##' | cut -d/ -f1)
+        asmcmd ls "$BASE" >/dev/null
+        FREE=$(sqlplus -s / as sysasm <<EOF
+        set pages 0 heading off feedback off
+        select usable_file_mb from v\$asm_diskgroup where upper(name)=upper('${DG}');
+        exit
+        EOF
+        )
+        FREE=$(echo "$FREE" | tr -d '[:space:]')
+        echo "ASM_FREE_MB=${FREE}"
+        if [ "${FREE:-0}" -lt "{{ source_size_mb | int }}" ]; then
+          echo "Insufficient ASM space in +${DG}"
+          exit 1
+        fi
+        asmcmd mkdir "$FULL" 2>/dev/null || true
+        asmcmd ls "$FULL"
+      args:
+        executable: /bin/bash
+      register: asm_export_dir
+      when:
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Show ASM export directory
+      debug:
+        var: asm_export_dir.stdout_lines
+      when:
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Create Oracle directory object for export path
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ source_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        whenever sqlerror exit sql.sqlcode
+        alter session set container={{ source_pdb }};
+        create or replace directory {{ directory_name }} as '{{ expdp_full_path }}';
+        grant read, write on directory {{ directory_name }} to public;
+        exit
+        EOF
+      when: use_expdp_dir | bool
+
+    - name: Confirm DBMS_CLOUD and Object Store library on non-ADB URI export
+      become: true
+      become_user: oracle
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID={{ source_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        LIB=""
+        for CAND in "$ORACLE_HOME/lib/libopc.so" "$ORACLE_HOME/rdbms/lib/libopc.so"; do
+          if [ -f "$CAND" ]; then
+            LIB="$CAND"
+            break
+          fi
+        done
+        echo "LIBOPC=${LIB:-MISSING}"
+        sqlplus -s / as sysdba <<EOF
+        whenever sqlerror exit sql.sqlcode
+        set pages 0 feedback off heading off verify off
+        alter session set container={{ source_pdb }};
+        select 'DBMS_CLOUD=' || status from dba_objects
+         where owner='C##CLOUD$SERVICE' or owner='C##CLOUD_SERVICE' or object_name='DBMS_CLOUD'
+         fetch first 1 rows only;
+        select 'DBMS_CLOUD_COUNT=' || count(*) from dba_objects
+         where object_name='DBMS_CLOUD' and object_type in ('PACKAGE','PACKAGE BODY') and status='VALID';
+        exit
+        EOF
+      args:
+        executable: /bin/bash
+      register: source_dbms_cloud
+      changed_when: false
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Show DBMS_CLOUD check
+      debug:
+        var: source_dbms_cloud.stdout_lines
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Fail if non-ADB URI export is missing DBMS_CLOUD or Object Store library
+      fail:
+        msg: |
+          Non-ADB URI export requires DBMS_CLOUD and the Object Store library.
+          Set expdp_dir_path for a local or ASM export, or install DBMS_CLOUD.
+
+          {{ source_dbms_cloud.stdout }}
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+        - "'LIBOPC=MISSING' in source_dbms_cloud.stdout or 'DBMS_CLOUD_COUNT=0' in source_dbms_cloud.stdout"
+
+    - name: Source precheck passed
+      debug:
+        msg:
+          - "Source PDB is open"
+          - "SOURCE_SIZE_MB={{ source_size_mb }}"
+          - "EXPORT_MODE={{ export_mode }}"
+          - "USE_EXPDP_DIR={{ use_expdp_dir }}"

@@ -226,6 +226,27 @@ Every CLI call uses `--config-file` from `oci_cli_config_file` and `--profile` f
 The job passes `--region` from the source or target region code, because one profile default region is not enough for a cross-region run.
 Namespace is read with `oci os ns get`. The user OCID for the temporary auth token is read from the profile.
 
+## Playbooks
+
+`main.yml` builds the dynamic inventory, then imports these files:
+
+| Tag | Playbook | Step |
+| --- | --- | --- |
+| `always` | `validate_survey.yml` | Validate and parse the survey |
+| `always` | `prepare_workdir.yml` | Create `/tmp/<reference_remedy>/` |
+| `step1` | `step1_source_wallet.yml` | Source wallet |
+| `step2` | `step2_target_wallet.yml` | Target wallet |
+| `step3` | `step3_source_precheck.yml` | Source precheck |
+| `step4` | `step4_target_precheck.yml` | Target precheck |
+| `step5` | `step5_bucket.yml` | Bucket |
+| `step6` | `step6_source_credential.yml` | Source Object Storage credential |
+| `step7` | `step7_export.yml` | Export |
+| `step8` | `step8_copy_export.yml` | Copy export files to bucket |
+| `step9` | `step9_wait_replication.yml` | Wait for replication |
+| `step10` | `step10_target_credential.yml` | Target Object Storage credential |
+| `step11` | `step11_import.yml` | Import |
+| `step12` | `step12_cleanup.yml` | Cleanup |
+
 | Region | Bastion host | FQDN |
 | --- | --- | --- |
 | RAT1 | rtr1ci00001do | rtr1ci00001do.snc1006.de1ds014001oci1.oraclevcn.com |

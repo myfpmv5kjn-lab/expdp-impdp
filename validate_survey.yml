@@ -1,0 +1,482 @@
+---
+- name: Validate Semaphore survey variables and parse lists
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+
+  vars:
+    allowed_regions:
+      - RAT1
+      - RAT2
+      - MIL1
+      - MIL2
+      - DUB1
+      - DUB2
+    oci_region_map:
+      RAT1: eu-dcc-rating-1
+      RAT2: eu-dcc-rating-2
+      MIL1: eu-dcc-milan-1
+      MIL2: eu-dcc-milan-2
+      DUB1: eu-dcc-dublin-1
+      DUB2: eu-dcc-dublin-2
+
+  tasks:
+
+    - name: Apply OCI CLI defaults when survey fields are empty
+      set_fact:
+        oci_cli_config_file: "{{ (oci_cli_config_file | default('/tmp/ocicli/ociconfig.cfg') | string | trim) or '/tmp/ocicli/ociconfig.cfg' }}"
+        oci_cli_profile: "{{ (oci_cli_profile | default('PAUL') | string | trim) or 'PAUL' }}"
+
+    - name: Normalize survey fields
+      set_fact:
+        reference_remedy: "{{ reference_remedy | default('') | string | trim }}"
+        source_region: "{{ source_region | default('') | string | trim | upper }}"
+        target_region: "{{ target_region | default('') | string | trim | upper }}"
+        source_compartment: "{{ source_compartment | default('') | string | trim }}"
+        target_compartment: "{{ target_compartment | default('') | string | trim }}"
+        source_adb_connect_string: "{{ source_adb_connect_string | default('') | string | trim }}"
+        source_adb_admin_pass: "{{ source_adb_admin_pass | default('') | string }}"
+        source_host: "{{ source_host | default('') | string | trim }}"
+        source_cdb: "{{ source_cdb | default('') | string | trim }}"
+        source_pdb: "{{ source_pdb | default('') | string | trim }}"
+        expdp_dir_path: "{{ expdp_dir_path | default('') | string | trim }}"
+        source_schemas: "{{ (source_schemas | join(',')) if (source_schemas is defined and source_schemas is not string and source_schemas is sequence) else (source_schemas | default('') | string) | trim }}"
+        source_tables: "{{ (source_tables | join(',')) if (source_tables is defined and source_tables is not string and source_tables is sequence) else (source_tables | default('') | string) | trim }}"
+        target_adb_connect_string: "{{ target_adb_connect_string | default('') | string | trim }}"
+        target_adb_admin_pass: "{{ target_adb_admin_pass | default('') | string }}"
+        target_host: "{{ target_host | default('') | string | trim }}"
+        target_cdb: "{{ target_cdb | default('') | string | trim }}"
+        target_pdb: "{{ target_pdb | default('') | string | trim }}"
+        remap_schema: "{{ (remap_schema | join(',')) if (remap_schema is defined and remap_schema is not string and remap_schema is sequence) else (remap_schema | default('') | string) | trim }}"
+        remap_table: "{{ (remap_table | join(',')) if (remap_table is defined and remap_table is not string and remap_table is sequence) else (remap_table | default('') | string) | trim }}"
+        remap_tablespace: "{{ remap_tablespace | default('') | string | trim }}"
+
+    - name: Validate mandatory survey variables
+      assert:
+        that:
+          - reference_remedy | length > 0
+          - source_region | length > 0
+          - target_region | length > 0
+          - source_compartment | length > 0
+          - target_compartment | length > 0
+        fail_msg: >-
+          Mandatory survey variables missing. Need reference_remedy, source_region,
+          source_compartment, target_region, and target_compartment.
+
+    - name: Validate reference_remedy format
+      fail:
+        msg: >-
+          reference_remedy must be a Remedy ticket such as INC43523452345.
+          Use letters, digits, and underscore only. Received: {{ reference_remedy }}
+      when: reference_remedy is not match('^[A-Za-z][A-Za-z0-9_]{2,49}$')
+
+    - name: Validate region codes
+      fail:
+        msg: >-
+          source_region and target_region must be RAT1, RAT2, MIL1, MIL2, DUB1, or DUB2.
+          Received source_region={{ source_region }} target_region={{ target_region }}
+      when: source_region not in allowed_regions or target_region not in allowed_regions
+
+    - name: Validate compartment OCIDs
+      fail:
+        msg: >-
+          source_compartment and target_compartment must be compartment OCIDs.
+          Received source_compartment={{ source_compartment }}
+          target_compartment={{ target_compartment }}
+      when: >-
+        not (source_compartment is match('^ocid1\\.compartment\\.'))
+        or not (target_compartment is match('^ocid1\\.compartment\\.'))
+
+    - name: Classify source side
+      set_fact:
+        source_adb_filled: "{{ (source_adb_connect_string | length > 0) and (source_adb_admin_pass | trim | length > 0) }}"
+        source_nonadb_filled: "{{ (source_host | length > 0) and (source_cdb | length > 0) and (source_pdb | length > 0) }}"
+        source_adb_any: "{{ (source_adb_connect_string | length > 0) or (source_adb_admin_pass | trim | length > 0) }}"
+        source_nonadb_any: "{{ (source_host | length > 0) or (source_cdb | length > 0) or (source_pdb | length > 0) }}"
+
+    - name: Classify target side
+      set_fact:
+        target_adb_filled: "{{ (target_adb_connect_string | length > 0) and (target_adb_admin_pass | trim | length > 0) }}"
+        target_nonadb_filled: "{{ (target_host | length > 0) and (target_cdb | length > 0) and (target_pdb | length > 0) }}"
+        target_adb_any: "{{ (target_adb_connect_string | length > 0) or (target_adb_admin_pass | trim | length > 0) }}"
+        target_nonadb_any: "{{ (target_host | length > 0) or (target_cdb | length > 0) or (target_pdb | length > 0) }}"
+
+    - name: Reject source side that is both ADB and non-ADB or neither
+      fail:
+        msg: >-
+          Source must be ADB or non-ADB, not both and not neither.
+          ADB fields: source_adb_connect_string and source_adb_admin_pass.
+          Non-ADB fields: source_host, source_cdb, source_pdb.
+          Leave the unused set empty.
+      when: >-
+        (source_adb_any | bool and source_nonadb_any | bool)
+        or (not (source_adb_filled | bool) and not (source_nonadb_filled | bool))
+
+    - name: Reject target side that is both ADB and non-ADB or neither
+      fail:
+        msg: >-
+          Target must be ADB or non-ADB, not both and not neither.
+          ADB fields: target_adb_connect_string and target_adb_admin_pass.
+          Non-ADB fields: target_host, target_cdb, target_pdb.
+          Leave the unused set empty.
+      when: >-
+        (target_adb_any | bool and target_nonadb_any | bool)
+        or (not (target_adb_filled | bool) and not (target_nonadb_filled | bool))
+
+    - name: Set source and target types
+      set_fact:
+        source_type: "{{ 'adb' if source_adb_filled | bool else 'nonadb' }}"
+        target_type: "{{ 'adb' if target_adb_filled | bool else 'nonadb' }}"
+        source_is_adb: "{{ source_adb_filled | bool }}"
+        target_is_adb: "{{ target_adb_filled | bool }}"
+        cross_region: "{{ source_region != target_region }}"
+        source_oci_region: "{{ oci_region_map[source_region] }}"
+        target_oci_region: "{{ oci_region_map[target_region] }}"
+        workdir: "/tmp/{{ reference_remedy }}"
+        bucket_name: "{{ reference_remedy }}"
+        credential_name: "{{ reference_remedy }}"
+        directory_name: "{{ reference_remedy | upper }}"
+        use_expdp_dir: "{{ expdp_dir_path | length > 0 }}"
+
+    - name: Reject expdp_dir_path on an ADB source
+      fail:
+        msg: >-
+          expdp_dir_path is a filesystem or ASM path on the source DB host.
+          Leave it empty for an ADB source so expdp writes dump files to the source bucket URI.
+      when:
+        - source_type == 'adb'
+        - use_expdp_dir | bool
+
+    - name: Require either source_schemas or source_tables
+      fail:
+        msg: >-
+          Fill either source_schemas or source_tables. Leave the other empty.
+          Received source_schemas='{{ source_schemas }}' source_tables='{{ source_tables }}'
+      when: >-
+        ((source_schemas | length > 0) and (source_tables | length > 0))
+        or ((source_schemas | length == 0) and (source_tables | length == 0))
+
+    - name: Set export mode
+      set_fact:
+        export_mode: "{{ 'schemas' if source_schemas | length > 0 else 'tables' }}"
+
+    - name: Parse source_schemas into a list
+      set_fact:
+        source_schema_list: >-
+          {{
+            source_schemas.split(',')
+            | map('trim')
+            | reject('equalto', '')
+            | list
+          }}
+      when: export_mode == 'schemas'
+
+    - name: Parse source_tables into a list
+      set_fact:
+        source_table_list: >-
+          {{
+            source_tables.split(',')
+            | map('trim')
+            | reject('equalto', '')
+            | list
+          }}
+      when: export_mode == 'tables'
+
+    - name: Fail if schema list is empty after parse
+      fail:
+        msg: "source_schemas parsed to an empty list"
+      when:
+        - export_mode == 'schemas'
+        - source_schema_list | length == 0
+
+    - name: Fail if table list is empty after parse
+      fail:
+        msg: "source_tables parsed to an empty list"
+      when:
+        - export_mode == 'tables'
+        - source_table_list | length == 0
+
+    - name: Validate each schema name
+      fail:
+        msg: "Invalid schema '{{ item }}'. Use an unquoted Oracle identifier."
+      loop: "{{ source_schema_list | default([]) }}"
+      when:
+        - export_mode == 'schemas'
+        - item is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+
+    - name: Validate each source entry is schema.table
+      fail:
+        msg: "Invalid source table '{{ item }}' - expected SCHEMA.TABLE"
+      loop: "{{ source_table_list | default([]) }}"
+      when:
+        - export_mode == 'tables'
+        - item.split('.') | length != 2
+          or item.split('.')[0] is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+          or item.split('.')[1] is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+
+    - name: Distinct source schemas in table mode
+      set_fact:
+        source_schema_list: "{{ source_table_list | map('regex_replace', '\\..*$', '') | unique | list }}"
+      when: export_mode == 'tables'
+
+    - name: Upper-case parsed object names
+      set_fact:
+        source_schema_list: "{{ source_schema_list | map('upper') | list }}"
+        source_table_list: "{{ (source_table_list | default([])) | map('upper') | list }}"
+
+    - name: Parse remap_schema when provided
+      set_fact:
+        remap_schema_list: >-
+          {{
+            remap_schema.split(',')
+            | map('trim')
+            | reject('equalto', '')
+            | map('upper')
+            | list
+          }}
+
+    - name: Parse remap_table when provided
+      set_fact:
+        remap_table_list: >-
+          {{
+            remap_table.split(',')
+            | map('trim')
+            | reject('equalto', '')
+            | map('upper')
+            | list
+          }}
+
+    - name: Reject remap_table outside table mode
+      fail:
+        msg: "remap_table is valid only with source_tables. Leave remap_table empty in schema mode."
+      when:
+        - remap_table_list | length > 0
+        - export_mode != 'tables'
+
+    - name: Enforce remap_schema count
+      fail:
+        msg: |
+          remap_schema must have the same number of entries as the source schemas.
+          source schemas ({{ source_schema_list | length }}): {{ source_schema_list }}
+          remap_schema    ({{ remap_schema_list | length }}): {{ remap_schema_list }}
+      when:
+        - remap_schema_list | length > 0
+        - remap_schema_list | length != source_schema_list | length
+
+    - name: Validate each remap schema name
+      fail:
+        msg: "Invalid remap schema '{{ item }}'. Use an unquoted Oracle identifier."
+      loop: "{{ remap_schema_list }}"
+      when:
+        - remap_schema_list | length > 0
+        - item is not match('^[A-Z][A-Z0-9_$#]*$')
+
+    - name: Enforce 1:1 remap_table parity with source_tables
+      fail:
+        msg: |
+          remap_table must have the same number of entries as source_tables, in the same order.
+          source_tables ({{ source_table_list | default([]) | length }}): {{ source_table_list | default([]) }}
+          remap_table   ({{ remap_table_list | length }}): {{ remap_table_list }}
+      when:
+        - remap_table_list | length > 0
+        - remap_table_list | length != (source_table_list | default([]) | length)
+
+    - name: Validate each remap table is schema.table
+      fail:
+        msg: "Invalid remap table '{{ item }}' - expected SCHEMA.TABLE"
+      loop: "{{ remap_table_list }}"
+      when:
+        - remap_table_list | length > 0
+        - item.split('.') | length != 2
+          or item.split('.')[0] is not match('^[A-Z][A-Z0-9_$#]*$')
+          or item.split('.')[1] is not match('^[A-Z][A-Z0-9_$#]*$')
+
+    - name: Default remap schema list to source names
+      set_fact:
+        effective_remap_schema_list: "{{ source_schema_list }}"
+      when: remap_schema_list | length == 0
+
+    - name: Use provided remap schema list
+      set_fact:
+        effective_remap_schema_list: "{{ remap_schema_list }}"
+      when: remap_schema_list | length > 0
+
+    - name: Default remap table list to source names
+      set_fact:
+        effective_remap_table_list: "{{ source_table_list | default([]) }}"
+      when:
+        - export_mode == 'tables'
+        - remap_table_list | length == 0
+
+    - name: Use provided remap table list
+      set_fact:
+        effective_remap_table_list: "{{ remap_table_list }}"
+      when:
+        - export_mode == 'tables'
+        - remap_table_list | length > 0
+
+    - name: Build schema remap pairs
+      set_fact:
+        schema_remap_pairs: "{{ dict(source_schema_list | zip(effective_remap_schema_list) | list) }}"
+
+    - name: Build table remap pairs
+      set_fact:
+        table_remap_pairs: "{{ dict((source_table_list | default([])) | zip(effective_remap_table_list | default([])) | list) }}"
+      when: export_mode == 'tables'
+
+    - name: Check remap_table destinations follow remap_schema
+      fail:
+        msg: >-
+          remap_table destination {{ item.1 }} does not match remap_schema
+          {{ schema_remap_pairs[item.0.split('.')[0]] }} for source {{ item.0 }}.
+      loop: "{{ (source_table_list | default([])) | zip(effective_remap_table_list | default([])) | list }}"
+      when:
+        - export_mode == 'tables'
+        - remap_table_list | length > 0
+        - remap_schema_list | length > 0
+        - item.1.split('.')[0] != schema_remap_pairs[item.0.split('.')[0]]
+
+    - name: Destination schema list
+      set_fact:
+        dest_schema_list: "{{ effective_remap_schema_list }}"
+
+    - name: Destination table list
+      set_fact:
+        dest_table_list: >-
+          {%- set out = [] -%}
+          {%- for t in source_table_list | default([]) -%}
+            {%- if remap_table_list | length > 0 -%}
+              {%- set _ = out.append(effective_remap_table_list[loop.index0]) -%}
+            {%- else -%}
+              {%- set _ = out.append(schema_remap_pairs[t.split('.')[0]] ~ '.' ~ t.split('.')[1]) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+      when: export_mode == 'tables'
+
+    - name: Empty destination table list in schema mode
+      set_fact:
+        dest_table_list: []
+        effective_remap_table_list: []
+      when: export_mode == 'schemas'
+
+    - name: Parse ADB PDB names from wallet aliases
+      set_fact:
+        source_adb_pdb_name: >-
+          {{
+            source_adb_connect_string
+            | regex_replace('(?i)_(high|medium|low|tp|tpurgent)$', '')
+            | upper
+          }}
+        target_adb_pdb_name: >-
+          {{
+            target_adb_connect_string
+            | regex_replace('(?i)_(high|medium|low|tp|tpurgent)$', '')
+            | upper
+          }}
+
+    - name: Fail if ADB connect string is not a wallet alias
+      fail:
+        msg: >-
+          ADB connect string must be a wallet alias such as PDBSRC_high, PDBSRC_medium, or PDBSRC_low.
+          source={{ source_adb_connect_string }} target={{ target_adb_connect_string }}
+      when: >-
+        (source_type == 'adb' and not (source_adb_connect_string is match('(?i)^[A-Za-z][A-Za-z0-9_]*_(high|medium|low|tp|tpurgent)$')))
+        or (target_type == 'adb' and not (target_adb_connect_string is match('(?i)^[A-Za-z][A-Za-z0-9_]*_(high|medium|low|tp|tpurgent)$')))
+
+    - name: Normalize expdp_dir_path
+      set_fact:
+        expdp_dir_base: "{{ expdp_dir_path | regex_replace('/+$', '') }}"
+        expdp_full_path: "{{ (expdp_dir_path | regex_replace('/+$', '')) ~ '/' ~ reference_remedy }}"
+        expdp_is_asm: "{{ expdp_dir_path is match('^\\+') }}"
+      when: use_expdp_dir | bool
+
+    - name: Set empty export path facts when expdp_dir_path is empty
+      set_fact:
+        expdp_dir_base: ""
+        expdp_full_path: ""
+        expdp_is_asm: false
+      when: not (use_expdp_dir | bool)
+
+    - name: Validate remap_tablespace name
+      fail:
+        msg: "Invalid remap_tablespace '{{ remap_tablespace }}'. Use an unquoted Oracle identifier."
+      when:
+        - remap_tablespace | length > 0
+        - remap_tablespace is not match('^[A-Za-z][A-Za-z0-9_$#]*$')
+
+    - name: Upper-case remap_tablespace
+      set_fact:
+        remap_tablespace: "{{ remap_tablespace | upper }}"
+      when: remap_tablespace | length > 0
+
+    - name: Publish parsed facts for later plays
+      set_fact:
+        reference_remedy: "{{ reference_remedy }}"
+        oci_cli_config_file: "{{ oci_cli_config_file }}"
+        oci_cli_profile: "{{ oci_cli_profile }}"
+        source_region: "{{ source_region }}"
+        target_region: "{{ target_region }}"
+        source_compartment: "{{ source_compartment }}"
+        target_compartment: "{{ target_compartment }}"
+        source_adb_connect_string: "{{ source_adb_connect_string }}"
+        source_adb_admin_pass: "{{ source_adb_admin_pass }}"
+        source_host: "{{ source_host }}"
+        source_cdb: "{{ source_cdb }}"
+        source_pdb: "{{ source_pdb }}"
+        target_adb_connect_string: "{{ target_adb_connect_string }}"
+        target_adb_admin_pass: "{{ target_adb_admin_pass }}"
+        target_host: "{{ target_host }}"
+        target_cdb: "{{ target_cdb }}"
+        target_pdb: "{{ target_pdb }}"
+        source_type: "{{ source_type }}"
+        target_type: "{{ target_type }}"
+        source_is_adb: "{{ source_is_adb }}"
+        target_is_adb: "{{ target_is_adb }}"
+        cross_region: "{{ cross_region }}"
+        source_oci_region: "{{ source_oci_region }}"
+        target_oci_region: "{{ target_oci_region }}"
+        workdir: "{{ workdir }}"
+        bucket_name: "{{ bucket_name }}"
+        credential_name: "{{ credential_name }}"
+        directory_name: "{{ directory_name }}"
+        use_expdp_dir: "{{ use_expdp_dir }}"
+        export_mode: "{{ export_mode }}"
+        source_schema_list: "{{ source_schema_list }}"
+        source_table_list: "{{ source_table_list | default([]) }}"
+        remap_schema_list: "{{ remap_schema_list }}"
+        remap_table_list: "{{ remap_table_list }}"
+        effective_remap_schema_list: "{{ effective_remap_schema_list }}"
+        effective_remap_table_list: "{{ effective_remap_table_list | default([]) }}"
+        schema_remap_pairs: "{{ schema_remap_pairs }}"
+        dest_schema_list: "{{ dest_schema_list }}"
+        dest_table_list: "{{ dest_table_list | default([]) }}"
+        source_adb_pdb_name: "{{ source_adb_pdb_name }}"
+        target_adb_pdb_name: "{{ target_adb_pdb_name }}"
+        expdp_dir_path: "{{ expdp_dir_path }}"
+        expdp_dir_base: "{{ expdp_dir_base }}"
+        expdp_full_path: "{{ expdp_full_path }}"
+        expdp_is_asm: "{{ expdp_is_asm }}"
+        remap_tablespace: "{{ remap_tablespace }}"
+        realm_domain: oraclecloud14.com
+
+    - name: Show parsed configuration
+      debug:
+        msg:
+          - "REFERENCE_REMEDY={{ reference_remedy }}"
+          - "WORKDIR={{ workdir }}"
+          - "OCI_CLI_CONFIG_FILE={{ oci_cli_config_file }}"
+          - "OCI_CLI_PROFILE={{ oci_cli_profile }}"
+          - "SOURCE_TYPE={{ source_type }} REGION={{ source_region }} OCI={{ source_oci_region }}"
+          - "TARGET_TYPE={{ target_type }} REGION={{ target_region }} OCI={{ target_oci_region }}"
+          - "CROSS_REGION={{ cross_region }}"
+          - "EXPORT_MODE={{ export_mode }}"
+          - "SOURCE_SCHEMAS={{ source_schema_list }}"
+          - "SOURCE_TABLES={{ source_table_list | default([]) }}"
+          - "REMAP_SCHEMA={{ effective_remap_schema_list }}"
+          - "REMAP_TABLE={{ effective_remap_table_list | default([]) }}"
+          - "DEST_SCHEMAS={{ dest_schema_list }}"
+          - "DEST_TABLES={{ dest_table_list | default([]) }}"
+          - "REMAP_TABLESPACE={{ remap_tablespace if remap_tablespace | length > 0 else '(unchanged)' }}"
+          - "EXPDP_DIR_PATH={{ expdp_dir_path if expdp_dir_path | length > 0 else '(bucket URI)' }}"
+          - "EXPDP_FULL_PATH={{ expdp_full_path if expdp_full_path | length > 0 else '(none)' }}"

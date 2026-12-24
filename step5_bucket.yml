@@ -1,0 +1,328 @@
+---
+- name: Create or reuse source bucket
+  hosts: source_bastion
+  gather_facts: false
+  tags: [step5]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    source_oci_region: "{{ hostvars['localhost']['source_oci_region'] }}"
+    source_compartment: "{{ hostvars['localhost']['source_compartment'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+
+  tasks:
+
+    - name: Check OCI CLI config and profile on source bastion
+      shell: |
+        set -euo pipefail
+        CFG="{{ oci_cli_config_file }}"
+        PROFILE="{{ oci_cli_profile }}"
+        test -f "$CFG"
+        grep -q "^\[${PROFILE}\]" "$CFG"
+        oci os ns get --config-file "$CFG" --profile "$PROFILE" --region "{{ source_oci_region }}" --query data --raw-output
+      args:
+        executable: /bin/bash
+      register: source_ns
+      changed_when: false
+
+    - name: Fail if source CLI, profile, or namespace lookup failed
+      fail:
+        msg: |
+          Source bastion OCI CLI, profile, or permission problem.
+          config={{ oci_cli_config_file }} profile={{ oci_cli_profile }} region={{ source_oci_region }}
+
+          {{ source_ns.stdout }}
+          {{ source_ns.stderr }}
+      when: source_ns.rc != 0 or (source_ns.stdout | trim | length == 0)
+
+    - name: Set source namespace
+      set_fact:
+        source_namespace: "{{ source_ns.stdout | trim }}"
+
+    - name: Create or reuse source bucket
+      shell: |
+        set -euo pipefail
+        CFG="{{ oci_cli_config_file }}"
+        PROFILE="{{ oci_cli_profile }}"
+        REGION="{{ source_oci_region }}"
+        NS="{{ source_namespace }}"
+        BUCKET="{{ bucket_name }}"
+        if oci os bucket get --namespace-name "$NS" --bucket-name "$BUCKET" \
+             --config-file "$CFG" --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1; then
+          echo "REUSE_BUCKET=YES"
+        else
+          oci os bucket create \
+            --compartment-id "{{ source_compartment }}" \
+            --name "$BUCKET" \
+            --namespace-name "$NS" \
+            --config-file "$CFG" \
+            --profile "$PROFILE" \
+            --region "$REGION"
+          echo "REUSE_BUCKET=NO"
+        fi
+        oci os bucket get --namespace-name "$NS" --bucket-name "$BUCKET" \
+          --config-file "$CFG" --profile "$PROFILE" --region "$REGION" \
+          --query 'data.name' --raw-output
+      args:
+        executable: /bin/bash
+      register: source_bucket
+      changed_when: "'REUSE_BUCKET=NO' in source_bucket.stdout"
+
+    - name: Show source bucket
+      debug:
+        var: source_bucket.stdout_lines
+
+    - name: Fail if source bucket is not available
+      fail:
+        msg: |
+          Source bucket {{ bucket_name }} could not be created or reused.
+
+          {{ source_bucket.stdout }}
+          {{ source_bucket.stderr }}
+      when: bucket_name not in source_bucket.stdout
+
+    - name: Persist source bucket metadata
+      copy:
+        dest: "{{ workdir }}/bucket.txt"
+        mode: "0644"
+        content: |
+          SOURCE_NAMESPACE={{ source_namespace }}
+          SOURCE_BUCKET={{ bucket_name }}
+          SOURCE_REGION={{ source_oci_region }}
+          CROSS_REGION={{ cross_region }}
+
+    - name: Store source namespace on localhost
+      delegate_to: localhost
+      delegate_facts: true
+      set_fact:
+        source_namespace: "{{ source_namespace }}"
+
+- name: Create or reuse target bucket on cross-region runs
+  hosts: target_bastion
+  gather_facts: false
+  tags: [step5]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    target_oci_region: "{{ hostvars['localhost']['target_oci_region'] }}"
+    target_compartment: "{{ hostvars['localhost']['target_compartment'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+
+  tasks:
+
+    - name: Skip target bucket on same-region runs
+      debug:
+        msg: "Step 5 target bucket skipped: source and target are in the same region."
+      when: not (cross_region | bool)
+
+    - name: Check OCI CLI config and profile on target bastion
+      shell: |
+        set -euo pipefail
+        CFG="{{ oci_cli_config_file }}"
+        PROFILE="{{ oci_cli_profile }}"
+        test -f "$CFG"
+        grep -q "^\[${PROFILE}\]" "$CFG"
+        oci os ns get --config-file "$CFG" --profile "$PROFILE" --region "{{ target_oci_region }}" --query data --raw-output
+      args:
+        executable: /bin/bash
+      register: target_ns
+      changed_when: false
+      when: cross_region | bool
+
+    - name: Fail if target CLI, profile, or namespace lookup failed
+      fail:
+        msg: |
+          Target bastion OCI CLI, profile, or permission problem.
+          config={{ oci_cli_config_file }} profile={{ oci_cli_profile }} region={{ target_oci_region }}
+
+          {{ target_ns.stdout }}
+          {{ target_ns.stderr }}
+      when:
+        - cross_region | bool
+        - target_ns.rc != 0 or (target_ns.stdout | trim | length == 0)
+
+    - name: Set target namespace
+      set_fact:
+        target_namespace: "{{ target_ns.stdout | trim }}"
+      when: cross_region | bool
+
+    - name: Create or reuse target bucket
+      shell: |
+        set -euo pipefail
+        CFG="{{ oci_cli_config_file }}"
+        PROFILE="{{ oci_cli_profile }}"
+        REGION="{{ target_oci_region }}"
+        NS="{{ target_namespace }}"
+        BUCKET="{{ bucket_name }}"
+        if oci os bucket get --namespace-name "$NS" --bucket-name "$BUCKET" \
+             --config-file "$CFG" --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1; then
+          echo "REUSE_BUCKET=YES"
+        else
+          oci os bucket create \
+            --compartment-id "{{ target_compartment }}" \
+            --name "$BUCKET" \
+            --namespace-name "$NS" \
+            --config-file "$CFG" \
+            --profile "$PROFILE" \
+            --region "$REGION"
+          echo "REUSE_BUCKET=NO"
+        fi
+        oci os bucket get --namespace-name "$NS" --bucket-name "$BUCKET" \
+          --config-file "$CFG" --profile "$PROFILE" --region "$REGION" \
+          --query 'data.name' --raw-output
+      args:
+        executable: /bin/bash
+      register: target_bucket
+      when: cross_region | bool
+
+    - name: Fail if target bucket is not available
+      fail:
+        msg: |
+          Target bucket {{ bucket_name }} could not be created or reused.
+
+          {{ target_bucket.stdout }}
+          {{ target_bucket.stderr }}
+      when:
+        - cross_region | bool
+        - bucket_name not in (target_bucket.stdout | default(''))
+
+    - name: Persist target namespace
+      copy:
+        dest: "{{ workdir }}/target_bucket.txt"
+        mode: "0644"
+        content: |
+          TARGET_NAMESPACE={{ target_namespace }}
+          TARGET_BUCKET={{ bucket_name }}
+          TARGET_REGION={{ target_oci_region }}
+      when: cross_region | bool
+
+    - name: Store target namespace on localhost
+      delegate_to: localhost
+      delegate_facts: true
+      set_fact:
+        target_namespace: "{{ target_namespace }}"
+      when: cross_region | bool
+
+- name: Create or reuse replication policy
+  hosts: source_bastion
+  gather_facts: false
+  tags: [step5]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    source_oci_region: "{{ hostvars['localhost']['source_oci_region'] }}"
+    target_oci_region: "{{ hostvars['localhost']['target_oci_region'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+
+  tasks:
+
+    - name: Skip replication policy on same-region runs
+      debug:
+        msg: "Step 5 replication policy skipped: source and target are in the same region."
+      when: not (cross_region | bool)
+
+    - name: Read source namespace
+      slurp:
+        src: "{{ workdir }}/bucket.txt"
+      register: bucket_meta
+      when: cross_region | bool
+
+    - name: Create or reuse replication policy named from reference_remedy
+      shell: |
+        set -euo pipefail
+        CFG="{{ oci_cli_config_file }}"
+        PROFILE="{{ oci_cli_profile }}"
+        REGION="{{ source_oci_region }}"
+        NS=$(awk -F= '/^SOURCE_NAMESPACE=/{print $2}' "{{ workdir }}/bucket.txt")
+        BUCKET="{{ bucket_name }}"
+        POLICY="{{ reference_remedy }}"
+        LIST=$(oci os replication list-replication-policies \
+          --bucket-name "$BUCKET" \
+          --namespace-name "$NS" \
+          --config-file "$CFG" \
+          --profile "$PROFILE" \
+          --region "$REGION" \
+          --all \
+          --output json)
+        echo "$LIST" > "{{ workdir }}/replication_policies.json"
+        python3 - "{{ workdir }}/replication_policies.json" "$POLICY" "{{ target_oci_region }}" "$BUCKET" <<'PY'
+        import json, sys
+        path, name, dest_region, dest_bucket = sys.argv[1:5]
+        data = json.load(open(path)).get("data") or []
+        for item in data:
+            if str(item.get("name") or "") == name:
+                print("REUSE_POLICY=YES")
+                print("POLICY_ID=%s" % item.get("id"))
+                sys.exit(0)
+        print("REUSE_POLICY=NO")
+        PY
+        if grep -q 'REUSE_POLICY=YES' "{{ workdir }}/replication_check.txt" 2>/dev/null; then
+          true
+        fi
+      args:
+        executable: /bin/bash
+      register: replication_list
+      when: cross_region | bool
+
+    - name: Parse replication reuse
+      shell: |
+        set -euo pipefail
+        python3 - "{{ workdir }}/replication_policies.json" "{{ reference_remedy }}" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1])).get("data") or []
+        name = sys.argv[2]
+        for item in data:
+            if str(item.get("name") or "") == name:
+                print("REUSE_POLICY=YES")
+                print("POLICY_ID=%s" % item.get("id"))
+                raise SystemExit(0)
+        print("REUSE_POLICY=NO")
+        PY
+      args:
+        executable: /bin/bash
+      register: replication_reuse
+      changed_when: false
+      when: cross_region | bool
+
+    - name: Create replication policy
+      shell: |
+        set -euo pipefail
+        NS=$(awk -F= '/^SOURCE_NAMESPACE=/{print $2}' "{{ workdir }}/bucket.txt")
+        oci os replication create-replication-policy \
+          --bucket-name "{{ bucket_name }}" \
+          --namespace-name "$NS" \
+          --destination-region "{{ target_oci_region }}" \
+          --destination-bucket "{{ bucket_name }}" \
+          --name "{{ reference_remedy }}" \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}"
+      args:
+        executable: /bin/bash
+      register: replication_create
+      when:
+        - cross_region | bool
+        - "'REUSE_POLICY=NO' in replication_reuse.stdout"
+
+    - name: Persist replication policy metadata
+      copy:
+        dest: "{{ workdir }}/replication.txt"
+        mode: "0644"
+        content: |
+          POLICY_NAME={{ reference_remedy }}
+          DEST_REGION={{ target_oci_region }}
+          DEST_BUCKET={{ bucket_name }}
+      when: cross_region | bool
+
+    - name: Bucket step completed
+      debug:
+        msg:
+          - "Source bucket {{ bucket_name }} is ready"
+          - "Cross-region={{ cross_region }}"

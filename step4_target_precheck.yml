@@ -1,0 +1,233 @@
+---
+- name: Target precheck
+  hosts: target_db
+  gather_facts: false
+  tags: [step4]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    target_type: "{{ hostvars['localhost']['target_type'] }}"
+    target_cdb: "{{ hostvars['localhost']['target_cdb'] }}"
+    target_pdb: "{{ hostvars['localhost']['target_pdb'] }}"
+    export_mode: "{{ hostvars['localhost']['export_mode'] }}"
+    dest_schema_list: "{{ hostvars['localhost']['dest_schema_list'] }}"
+    dest_table_list: "{{ hostvars['localhost']['dest_table_list'] }}"
+    remap_schema_list: "{{ hostvars['localhost']['remap_schema_list'] }}"
+    remap_table_list: "{{ hostvars['localhost']['remap_table_list'] }}"
+    remap_tablespace: "{{ hostvars['localhost']['remap_tablespace'] }}"
+    wallet_dir: "{{ hostvars['localhost']['workdir'] }}/target_wallet"
+    target_adb_connect_string: "{{ hostvars['localhost']['target_adb_connect_string'] }}"
+
+  tasks:
+
+    - name: Read recorded source size
+      slurp:
+        src: "{{ workdir }}/source_size_mb.txt"
+      register: source_size_file
+
+    - name: Fail if source size was not recorded
+      fail:
+        msg: "Missing {{ workdir }}/source_size_mb.txt. Run step 3 first."
+      when: source_size_file.content is not defined
+
+    - name: Set source size MB
+      set_fact:
+        source_size_mb: "{{ (source_size_file.content | b64decode | trim) | int }}"
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ target_cdb }}:" /etc/oratab | cut -d: -f2
+      register: oh
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Fail if target CDB missing
+      fail:
+        msg: "Target CDB {{ target_cdb }} not found in /etc/oratab"
+      when:
+        - target_type != 'adb'
+        - oh.stdout | trim == ""
+
+    - name: Confirm target wallet exists for ADB
+      stat:
+        path: "{{ wallet_dir }}/tnsnames.ora"
+      register: target_wallet_stat
+      when: target_type == 'adb'
+
+    - name: Fail if target wallet is missing
+      fail:
+        msg: "Target wallet missing at {{ wallet_dir }}. Run step 2 first."
+      when:
+        - target_type == 'adb'
+        - not (target_wallet_stat.stat.exists | default(false))
+
+    - name: Probe target PDB, destination objects, tablespace, and free space on non-ADB
+      become: true
+      become_user: oracle
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID={{ target_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        whenever sqlerror exit sql.sqlcode
+        set pages 0 lines 200 feedback off heading off verify off
+        prompt PDB_OPEN
+        select open_mode from v\$pdbs where name=upper('{{ target_pdb }}');
+        alter session set container={{ target_pdb }};
+        {% if export_mode == 'schemas' %}
+        {% for s in dest_schema_list %}
+        select 'SCHEMA|{{ s }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
+        from dba_users where username=upper('{{ s }}');
+        {% endfor %}
+        {% else %}
+        {% for t in dest_table_list %}
+        select 'TABLE|{{ t }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
+        from dba_tables
+        where owner=upper('{{ t.split('.')[0] }}') and table_name=upper('{{ t.split('.')[1] }}');
+        {% endfor %}
+        {% endif %}
+        {% if remap_tablespace | length > 0 %}
+        select 'TABLESPACE|{{ remap_tablespace }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
+        from dba_tablespaces where tablespace_name=upper('{{ remap_tablespace }}');
+        prompt FREE_MB
+        select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space
+        where tablespace_name=upper('{{ remap_tablespace }}');
+        {% else %}
+        prompt FREE_MB
+        select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space;
+        {% endif %}
+        select 'DBMS_CLOUD_COUNT=' || count(*) from dba_objects
+         where object_name='DBMS_CLOUD' and object_type in ('PACKAGE','PACKAGE BODY') and status='VALID';
+        exit
+        EOF
+      register: target_probe
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Probe target PDB, destination objects, tablespace, and free space on ADB
+      shell: |
+        set -euo pipefail
+        export TNS_ADMIN="{{ wallet_dir }}"
+        PASS=$(cat <<'PWD'
+        {{ hostvars['localhost']['target_adb_admin_pass'] }}
+        PWD
+        )
+        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        sqlplus -s -L /nolog <<EOF
+        whenever sqlerror exit sql.sqlcode
+        set pages 0 lines 200 feedback off heading off verify off
+        connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
+        prompt PDB_OPEN
+        select open_mode from v\$pdbs where name=(select sys_context('USERENV','CON_NAME') from dual);
+        {% if export_mode == 'schemas' %}
+        {% for s in dest_schema_list %}
+        select 'SCHEMA|{{ s }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
+        from dba_users where username=upper('{{ s }}');
+        {% endfor %}
+        {% else %}
+        {% for t in dest_table_list %}
+        select 'TABLE|{{ t }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
+        from dba_tables
+        where owner=upper('{{ t.split('.')[0] }}') and table_name=upper('{{ t.split('.')[1] }}');
+        {% endfor %}
+        {% endif %}
+        {% if remap_tablespace | length > 0 %}
+        select 'TABLESPACE|{{ remap_tablespace }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
+        from dba_tablespaces where tablespace_name=upper('{{ remap_tablespace }}');
+        {% endif %}
+        prompt FREE_MB
+        select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space;
+        exit
+        EOF
+      args:
+        executable: /bin/bash
+      register: target_probe
+      changed_when: false
+      when: target_type == 'adb'
+
+    - name: Show target probe output
+      debug:
+        var: target_probe.stdout_lines
+
+    - name: Fail if target PDB is not open
+      fail:
+        msg: |
+          Target PDB is not open.
+
+          {{ target_probe.stdout }}
+      when: "'READ WRITE' not in (target_probe.stdout | upper)"
+
+    - name: Fail if a destination schema or table already exists
+      fail:
+        msg: |
+          Destination schemas or tables must be absent before import.
+
+          {{ target_probe.stdout }}
+      when: "'|EXISTS' in target_probe.stdout"
+
+    - name: Fail if remap_tablespace is missing
+      fail:
+        msg: "remap_tablespace {{ remap_tablespace }} does not exist on the target"
+      when:
+        - remap_tablespace | length > 0
+        - "'TABLESPACE|' ~ remap_tablespace ~ '|MISSING' in target_probe.stdout"
+
+    - name: Extract target free MB
+      set_fact:
+        target_free_mb: >-
+          {{
+            target_probe.stdout
+            | regex_search('FREE_MB\\s+([0-9]+)', '\\1')
+            | first
+            | default('0')
+            | int
+          }}
+
+    - name: Show space report
+      debug:
+        msg:
+          - "SOURCE_SIZE_MB={{ source_size_mb }}"
+          - "TARGET_FREE_MB={{ target_free_mb }}"
+          - "REMAP_TABLESPACE={{ remap_tablespace if remap_tablespace | length > 0 else '(unchanged)' }}"
+
+    - name: Fail if insufficient target space
+      fail:
+        msg: |
+          Insufficient space for the recorded source size
+          Required MB : {{ source_size_mb }}
+          Free MB     : {{ target_free_mb }}
+      when: (target_free_mb | int) < (source_size_mb | int)
+
+    - name: Confirm Object Store library on non-ADB target
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        if [ -f "$ORACLE_HOME/lib/libopc.so" ] || [ -f "$ORACLE_HOME/rdbms/lib/libopc.so" ]; then
+          echo "LIBOPC=OK"
+        else
+          echo "LIBOPC=MISSING"
+        fi
+      register: target_libopc
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Fail if non-ADB target is missing DBMS_CLOUD or Object Store library
+      fail:
+        msg: |
+          Non-ADB import requires DBMS_CLOUD and the Object Store library.
+
+          {{ target_probe.stdout }}
+          {{ target_libopc.stdout | default('') }}
+      when:
+        - target_type != 'adb'
+        - "'DBMS_CLOUD_COUNT=0' in target_probe.stdout or 'LIBOPC=MISSING' in (target_libopc.stdout | default(''))"
+
+    - name: Target precheck passed
+      debug:
+        msg: |
+          Target validation successful
+          Source size MB : {{ source_size_mb }}
+          Target free MB : {{ target_free_mb }}

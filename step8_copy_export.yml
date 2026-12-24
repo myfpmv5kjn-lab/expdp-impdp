@@ -1,0 +1,199 @@
+---
+- name: Stage export dump files on the source host
+  hosts: source_db
+  gather_facts: false
+  tags: [step8]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    expdp_full_path: "{{ hostvars['localhost']['expdp_full_path'] }}"
+    expdp_is_asm: "{{ hostvars['localhost']['expdp_is_asm'] }}"
+    source_type: "{{ hostvars['localhost']['source_type'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+
+  tasks:
+
+    - name: Skip copy when expdp_dir_path is empty
+      debug:
+        msg: "Step 8 skipped: expdp wrote dump files directly to the source bucket URI."
+      when: not (use_expdp_dir | bool)
+
+    - name: Create local dump staging directory
+      become: true
+      file:
+        path: "{{ workdir }}/dumps"
+        state: directory
+        owner: oracle
+        group: oinstall
+        mode: "0755"
+      when: use_expdp_dir | bool
+
+    - name: Copy filesystem dump files into staging
+      become: true
+      become_user: oracle
+      shell: |
+        set -euo pipefail
+        SRC="{{ expdp_full_path }}"
+        DEST="{{ workdir }}/dumps"
+        rm -f "$DEST"/*
+        found=0
+        for f in "$SRC"/{{ reference_remedy }}_*.dmp "$SRC"/*.dmp; do
+          [ -f "$f" ] || continue
+          cp -a "$f" "$DEST"/
+          found=1
+        done
+        if [ "$found" -eq 0 ]; then
+          echo "No dump files found in $SRC"
+          exit 1
+        fi
+        ls -l "$DEST"
+      args:
+        executable: /bin/bash
+      register: stage_fs_dumps
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Read ASM dump files on the source host
+      become: true
+      become_user: grid
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f1)
+        export ORACLE_HOME=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f2)
+        export PATH=$ORACLE_HOME/bin:$PATH
+        SRC="{{ expdp_full_path }}"
+        DEST="{{ workdir }}/dumps"
+        mkdir -p "$DEST"
+        rm -f "$DEST"/*
+        found=0
+        for f in $(asmcmd ls "$SRC" | awk '{print $NF}' | grep -E '\.dmp$' || true); do
+          base=$(basename "$f")
+          asmcmd cp "${SRC}/${base}" "${DEST}/${base}"
+          found=1
+        done
+        if [ "$found" -eq 0 ]; then
+          echo "No dump files found in ASM path $SRC"
+          asmcmd ls "$SRC" || true
+          exit 1
+        fi
+        chmod 644 "$DEST"/* || true
+        ls -l "$DEST"
+      args:
+        executable: /bin/bash
+      register: stage_asm_dumps
+      when:
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: List staged dump files
+      become: true
+      find:
+        paths: "{{ workdir }}/dumps"
+        patterns: "*.dmp"
+      register: staged_dumps
+      when: use_expdp_dir | bool
+
+    - name: Fail if no dump files were staged
+      fail:
+        msg: "No dump files found under {{ workdir }}/dumps"
+      when:
+        - use_expdp_dir | bool
+        - (staged_dumps.files | default([]) | length) == 0
+
+    - name: Fetch staged dump files to Semaphore
+      fetch:
+        src: "{{ item.path }}"
+        dest: "/tmp/{{ reference_remedy }}/dumps/"
+        flat: true
+      loop: "{{ staged_dumps.files | default([]) }}"
+      when: use_expdp_dir | bool
+
+- name: Upload staged dump files to the source bucket
+  hosts: source_bastion
+  gather_facts: false
+  tags: [step8]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    source_oci_region: "{{ hostvars['localhost']['source_oci_region'] }}"
+
+  tasks:
+
+    - name: Skip upload when expdp_dir_path is empty
+      debug:
+        msg: "Step 8 skipped: dump files are already in the source bucket."
+      when: not (use_expdp_dir | bool)
+
+    - name: Find staged dump files on Semaphore
+      find:
+        paths: "/tmp/{{ reference_remedy }}/dumps"
+        patterns: "*.dmp"
+      delegate_to: localhost
+      register: local_dumps
+      when: use_expdp_dir | bool
+
+    - name: Fail if no dump files were staged
+      fail:
+        msg: "No dump files were staged for upload. Run the source copy part of step 8 first."
+      when:
+        - use_expdp_dir | bool
+        - (local_dumps.files | default([]) | length) == 0
+
+    - name: Copy dump files to source bastion
+      copy:
+        src: "{{ item.path }}"
+        dest: "{{ workdir }}/{{ item.path | basename }}"
+        mode: "0644"
+      loop: "{{ local_dumps.files | default([]) }}"
+      when: use_expdp_dir | bool
+
+    - name: Upload dump files to the source bucket
+      shell: |
+        set -euo pipefail
+        NS=$(awk -F= '/^SOURCE_NAMESPACE=/{print $2}' "{{ workdir }}/bucket.txt")
+        FILE="{{ workdir }}/{{ item.path | basename }}"
+        OBJ="{{ item.path | basename }}"
+        oci os object put \
+          --namespace-name "$NS" \
+          --bucket-name "{{ bucket_name }}" \
+          --file "$FILE" \
+          --name "$OBJ" \
+          --force \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}"
+      args:
+        executable: /bin/bash
+      loop: "{{ local_dumps.files | default([]) }}"
+      when: use_expdp_dir | bool
+
+    - name: Record uploaded dump objects
+      copy:
+        dest: "{{ workdir }}/dump_objects.txt"
+        mode: "0644"
+        content: |
+          {% for item in local_dumps.files | default([]) %}
+          {{ item.path | basename }}
+          {% endfor %}
+      when: use_expdp_dir | bool
+
+    - name: Copy dump object list to target bastion
+      delegate_to: target_bastion
+      copy:
+        dest: "{{ workdir }}/dump_objects.txt"
+        mode: "0644"
+        content: |
+          {% for item in local_dumps.files | default([]) %}
+          {{ item.path | basename }}
+          {% endfor %}
+      when: use_expdp_dir | bool
+
+    - name: Copy completed
+      debug:
+        msg: "Dump files uploaded to source bucket {{ bucket_name }}"
+      when: use_expdp_dir | bool
