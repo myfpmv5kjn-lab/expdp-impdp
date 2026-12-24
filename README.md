@@ -23,7 +23,7 @@ Semaphore survey variables are the only runtime input.
 - Every working directory is `/tmp/<reference_remedy>/`. Example: `/tmp/INC43523452345/`.
 - `expdp_dir_path` is optional. Leave it empty to write the export dump files directly to the source bucket URI.
 - If `expdp_dir_path` is filled, `expdp` writes the dump files to that path. Example: `+DATA/datapump/`. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
-- When `expdp_dir_path` is filled, the job copies those dump files to the source bucket after export, because import always reads from the bucket.
+- When `expdp_dir_path` is filled, a separate step copies those dump files from that path to the source bucket, because import always reads from the bucket.
 
 ## Survey variables
 
@@ -159,28 +159,43 @@ remap_tablespace           = DATA
 
 ## Flow
 
-1. Validate survey and classify source and target.
-2. Connect to each side with its own login and check the requested schemas or tables.
-3. Create the Object Storage bucket named from `reference_remedy`. If regions differ, create the source and dest buckets with that same ticket name and a replication policy named from the ticket.
-4. Export from the source. If `expdp_dir_path` is filled, write the dump files to that path and then copy them to the source bucket. If it is empty, write the dump files directly to the source bucket URI.
-5. If regions differ, wait until the dump files are present in the dest bucket.
-6. Import into the target with the remaps.
-7. Verify the imported objects.
-8. Clean up credentials, auth tokens, wallets, work files, dump objects, replication, and buckets.
+Inventory build and survey validation run on every start, including a restart. A failed step stops the run. Cleanup stays last, so the buckets and dump files remain available for a restart.
 
-Same region:
+1. **Source wallet**  
+   ADB only. Download the source wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection.
 
-- step 1 create bucket named `reference_remedy`
-- step 2 expdp
-- step 3 impdp
-- step 4 drop bucket
+2. **Target wallet**  
+   ADB only. Download the target wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection.
 
-Different regions:
+3. **Source precheck**  
+   Log in to the source, confirm the PDB is open, and confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm that path exists and has space for the dump files.
 
-- step 1 create source bucket + create dest bucket + replication policy, all named from `reference_remedy`
-- step 2 expdp
-- step 3 impdp
-- step 4 drop bucket (source + dest)
+4. **Target precheck**  
+   Log in to the target, confirm the PDB is open, confirm the destination objects are absent, validate remaps, and confirm there is enough free space for the import.
+
+5. **Bucket**  
+   Create or reuse the `reference_remedy` bucket. Cross-region runs also create the target bucket and the replication policy.
+
+6. **Source Object Storage credential**  
+   Create a temporary auth token and the source DBMS_CLOUD credential when export writes directly to the bucket URI.
+
+7. **Export**  
+   Run `expdp`. If `expdp_dir_path` is filled, write the dump files to that path. If it is empty, write the dump files directly to the source bucket URI. Fail the step if Data Pump reports errors.
+
+8. **Copy export files to bucket**  
+   Runs only when `expdp_dir_path` is filled. Copy the dump files from that path to the source bucket.
+
+9. **Wait for replication**  
+   Cross-region only. Wait until the dump files are in the target bucket.
+
+10. **Target Object Storage credential**  
+    Create a temporary auth token and the target DBMS_CLOUD credential.
+
+11. **Import**  
+    Run `impdp` from the bucket with the remaps. Same-region runs read the source bucket. Cross-region runs read the target bucket. Fail the step if Data Pump reports errors.
+
+12. **Cleanup**  
+    Drop temporary credentials and auth tokens. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete the dump files from that path.
 
 ## Bastion routing
 
