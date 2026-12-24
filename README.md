@@ -25,6 +25,7 @@ Semaphore survey variables are the only runtime input.
 - If `expdp_dir_path` is filled, the job creates `<expdp_dir_path>/<reference_remedy>/` and an Oracle directory object for that path. Example: `+DATA/datapump/INC43523452345/`. `expdp` writes the dump files there. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
 - When `expdp_dir_path` is filled, a separate step copies those dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket, because import always reads from the bucket.
 - `source_compartment` and `target_compartment` are the compartment OCIDs used to create the buckets.
+- Cleanup deletes the temporary auth tokens created for this run.
 
 ## Survey variables
 
@@ -206,7 +207,7 @@ Inventory build and survey validation run on every start, including a restart. A
     Run `impdp` from the bucket with the remaps. Same-region runs read the source bucket. Cross-region runs read the target bucket. Fail the step if Data Pump reports errors.
 
 12. **Cleanup**  
-    Drop temporary credentials and auth tokens. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete `<expdp_dir_path>/<reference_remedy>/` and its Oracle directory object.
+    Drop temporary credentials and delete the temporary auth tokens created for this run. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete `<expdp_dir_path>/<reference_remedy>/` and its Oracle directory object.
 
 ## Bastion routing
 
