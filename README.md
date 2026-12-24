@@ -168,10 +168,10 @@ Inventory build and survey validation run on every start, including a restart. A
    ADB only. Download the target wallet into `/tmp/<reference_remedy>/` and test the ADMIN connection.
 
 3. **Source precheck**  
-   Log in to the source, confirm the PDB is open, and confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm that path exists and has space for the dump files.
+   Log in to the source, confirm the PDB is open, and confirm the requested schemas or tables exist and can be exported. Record their size. If `expdp_dir_path` is filled, confirm that path exists and has space for the dump files. If the source is non-ADB and `expdp_dir_path` is empty, confirm `DBMS_CLOUD` and the Object Store library are usable.
 
 4. **Target precheck**  
-   Log in to the target, confirm the PDB is open, confirm the destination objects are absent, validate remaps, and confirm there is enough free space for the import.
+   Log in to the target, confirm the PDB is open, confirm the destination objects are absent, validate remaps, and confirm there is enough free space for the import. If the target is non-ADB, confirm `DBMS_CLOUD` and the Object Store library are usable.
 
 5. **Bucket**  
    Create or reuse the `reference_remedy` bucket. Cross-region runs also create the target bucket and the replication policy.
