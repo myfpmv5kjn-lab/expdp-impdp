@@ -21,6 +21,9 @@ Semaphore survey variables are the only runtime input.
 - `reference_remedy` is required and must be a Remedy ticket such as `INC43523452345`.
 - Temporary resources use that ticket as their name: buckets, replication policy, Object Storage credential, and auth token description.
 - Every working directory is `/tmp/<reference_remedy>/`. Example: `/tmp/INC43523452345/`.
+- `expdp_dir_path` is optional. Leave it empty to write the export dump files directly to the source bucket URI.
+- If `expdp_dir_path` is filled, `expdp` writes the dump files to that path. Example: `+DATA/datapump/`. Use this for a 19c non-ADB source, which can import from a bucket URI and cannot export to a bucket URI.
+- When `expdp_dir_path` is filled, the job copies those dump files to the source bucket after export, because import always reads from the bucket.
 
 ## Survey variables
 
@@ -35,6 +38,7 @@ Semaphore survey variables are the only runtime input.
 | `source_host` | non-ADB | DB node1 host. Leave empty for ADB. |
 | `source_cdb` | non-ADB | Source CDB instance1. Leave empty for ADB. |
 | `source_pdb` | non-ADB | Source PDB name. Leave empty for ADB. |
+| `expdp_dir_path` | optional | Export dump directory. Example: `+DATA/datapump/`. If filled, `expdp` writes the dump files to this path. Leave empty to write the dump files directly to the source bucket URI. |
 | `source_schemas` | one of schemas/tables | Full schemas, comma-separated. Example: `SCHEMA1, SCHEMA2` |
 | `source_tables` | one of schemas/tables | Example: `SCHEMA1.TABLE1, SCHEMA2.TABLE1, SCHEMA2.TABLE2` |
 | `target_region` | always | Same region codes as source. |
@@ -61,6 +65,7 @@ source_adb_admin_pass      = ********
 source_host                =
 source_cdb                 =
 source_pdb                 =
+expdp_dir_path             =
 source_schemas             = SCHEMA1, SCHEMA2
 source_tables              =
 target_region              = MIL1
@@ -86,6 +91,7 @@ source_adb_admin_pass      =
 source_host                = source-exa-node1
 source_cdb                 = CDBSRC1
 source_pdb                 = PDBSRC
+expdp_dir_path             = +DATA/datapump/
 source_schemas             =
 source_tables              = SCHEMA1.TABLE1, SCHEMA2.TABLE2
 target_region              = MIL1
@@ -111,6 +117,7 @@ source_adb_admin_pass      = ********
 source_host                =
 source_cdb                 =
 source_pdb                 =
+expdp_dir_path             =
 source_schemas             = SCHEMA1, SCHEMA2
 source_tables              =
 target_region              = DUB2
@@ -136,6 +143,7 @@ source_adb_admin_pass      =
 source_host                = source-exa-node1
 source_cdb                 = CDBSRC1
 source_pdb                 = PDBSRC
+expdp_dir_path             = +DATA/datapump/
 source_schemas             =
 source_tables              = SCHEMA1.TABLE1, SCHEMA2.TABLE1, SCHEMA2.TABLE2
 target_region              = MIL1
@@ -154,7 +162,7 @@ remap_tablespace           = DATA
 1. Validate survey and classify source and target.
 2. Connect to each side with its own login and check the requested schemas or tables.
 3. Create the Object Storage bucket named from `reference_remedy`. If regions differ, create the source and dest buckets with that same ticket name and a replication policy named from the ticket.
-4. Export from the source.
+4. Export from the source. If `expdp_dir_path` is filled, write the dump files to that path and then copy them to the source bucket. If it is empty, write the dump files directly to the source bucket URI.
 5. If regions differ, wait until the dump files are present in the dest bucket.
 6. Import into the target with the remaps.
 7. Verify the imported objects.
