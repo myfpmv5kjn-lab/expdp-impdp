@@ -19,13 +19,14 @@ Semaphore survey variables are the only runtime input.
 - The same config file path and profile must exist on every bastion that runs CLI commands. For a cross-region run, that is both the source bastion and the target bastion.
 - The `key_file` path inside the profile must be readable on those bastions.
 - `reference_remedy` is required and must be a Remedy ticket such as `INC43523452345`.
-- Temporary resources use that ticket as their name: buckets, replication policy, Object Storage credential, auth token description, and work directories.
+- Temporary resources use that ticket as their name: buckets, replication policy, Object Storage credential, and auth token description.
+- Every working directory is `/tmp/<reference_remedy>/`. Example: `/tmp/INC43523452345/`.
 
 ## Survey variables
 
 | Survey name | Fill when | Note |
 | --- | --- | --- |
-| `reference_remedy` | always | Remedy ticket. Example: `INC43523452345`. Used as the name of temporary resources such as buckets. |
+| `reference_remedy` | always | Remedy ticket. Example: `INC43523452345`. Used as the name of temporary resources such as buckets. Working directory: `/tmp/INC43523452345/`. |
 | `oci_cli_config_file` | always | Default: `/tmp/ocicli/ociconfig.cfg`. Existing OCI CLI config file on the bastion. |
 | `oci_cli_profile` | always | Default: `PAUL`. Profile name inside that config file. |
 | `source_region` | always | `DUB1`, `DUB2`, `MIL1`, `MIL2`, `RAT1`, or `RAT2`. Used for bastion and bucket. |
