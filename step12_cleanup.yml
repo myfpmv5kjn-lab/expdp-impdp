@@ -34,6 +34,7 @@
         export ORACLE_HOME={{ oh.stdout | trim }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -s / as sysdba <<EOF
+        set verify off echo off
         alter session set container={{ source_pdb }};
         begin
           dbms_cloud.drop_credential('{{ credential_name }}');
@@ -43,20 +44,36 @@
         /
         exit
         EOF
+      register: source_credential_drop_nonadb
       when:
         - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Show source credential cleanup
+      debug:
+        var: source_credential_drop_nonadb.stdout_lines
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Write source ADMIN password file for cleanup
+      copy:
+        dest: "{{ workdir }}/source_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['source_adb_admin_pass'] }}"
+      no_log: true
+      when:
+        - source_type == 'adb'
         - not (use_expdp_dir | bool)
 
     - name: Drop source credential on ADB
       shell: |
         set -euo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        PASS=$(cat <<'PWD'
-        {{ hostvars['localhost']['source_adb_admin_pass'] }}
-        PWD
-        )
-        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        sqlplus -s -L /nolog <<EOF
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        OUT=$(sqlplus -s -L /nolog <<EOF
+        set verify off echo off
         connect ADMIN/"${PASS}"@{{ source_adb_connect_string }}
         begin
           dbms_cloud.drop_credential('{{ credential_name }}');
@@ -66,9 +83,23 @@
         /
         exit
         EOF
+        2>&1
+        )
+        RC=$?
+        set -e
+        printf '%s\n' "$OUT" | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
+        rm -f "{{ workdir }}/source_adb_admin.pass"
+        exit $RC
       args:
         executable: /bin/bash
-      no_log: true
+      register: source_credential_drop
+      when:
+        - source_type == 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Show source credential cleanup
+      debug:
+        var: source_credential_drop.stdout_lines
       when:
         - source_type == 'adb'
         - not (use_expdp_dir | bool)
@@ -105,6 +136,7 @@
         export ORACLE_HOME={{ oh.stdout | trim }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -s / as sysdba <<EOF
+        set verify off echo off
         alter session set container={{ target_pdb }};
         begin
           dbms_cloud.drop_credential('{{ credential_name }}');
@@ -114,18 +146,30 @@
         /
         exit
         EOF
+      register: target_credential_drop_nonadb
       when: target_type != 'adb'
+
+    - name: Show target credential cleanup
+      debug:
+        var: target_credential_drop_nonadb.stdout_lines
+      when: target_type != 'adb'
+
+    - name: Write target ADMIN password file for cleanup
+      copy:
+        dest: "{{ workdir }}/target_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['target_adb_admin_pass'] }}"
+      no_log: true
+      when: target_type == 'adb'
 
     - name: Drop target credential on ADB
       shell: |
         set -euo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        PASS=$(cat <<'PWD'
-        {{ hostvars['localhost']['target_adb_admin_pass'] }}
-        PWD
-        )
-        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        sqlplus -s -L /nolog <<EOF
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        OUT=$(sqlplus -s -L /nolog <<EOF
+        set verify off echo off
         connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
         begin
           dbms_cloud.drop_credential('{{ credential_name }}');
@@ -135,9 +179,21 @@
         /
         exit
         EOF
+        2>&1
+        )
+        RC=$?
+        set -e
+        printf '%s\n' "$OUT" | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
+        rm -f "{{ workdir }}/target_adb_admin.pass"
+        exit $RC
       args:
         executable: /bin/bash
-      no_log: true
+      register: target_credential_drop
+      when: target_type == 'adb'
+
+    - name: Show target ADB credential cleanup
+      debug:
+        var: target_credential_drop.stdout_lines
       when: target_type == 'adb'
 
 - name: Delete source auth tokens, dumps, replication, and source bucket
@@ -197,6 +253,10 @@
         executable: /bin/bash
       register: source_tokens_cleanup
       failed_when: false
+
+    - name: Show source auth tokens selected for cleanup
+      debug:
+        var: source_tokens_cleanup.stdout_lines
 
     - name: Delete one source auth token
       shell: |
@@ -288,6 +348,10 @@
       register: source_cleanup_objects
       failed_when: false
 
+    - name: Show source bucket objects selected for cleanup
+      debug:
+        var: source_cleanup_objects.stdout_lines
+
     - name: Delete one source bucket object
       shell: |
         NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
@@ -360,6 +424,10 @@
       register: target_tokens_cleanup
       failed_when: false
 
+    - name: Show target auth tokens selected for cleanup
+      debug:
+        var: target_tokens_cleanup.stdout_lines
+
     - name: Delete one target auth token
       shell: |
         USER_OCID=$(python3 - "{{ oci_cli_config_file }}" "{{ oci_cli_profile }}" <<'PY'
@@ -408,6 +476,11 @@
       register: target_cleanup_objects
       when: cross_region | bool
       failed_when: false
+
+    - name: Show target bucket objects selected for cleanup
+      debug:
+        var: target_cleanup_objects.stdout_lines
+      when: cross_region | bool
 
     - name: Delete one target bucket object
       shell: |

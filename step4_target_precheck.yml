@@ -33,6 +33,20 @@
       set_fact:
         source_size_mb: "{{ (source_size_file.content | b64decode | trim) | int }}"
 
+    - name: Read recorded source tablespaces
+      slurp:
+        src: "{{ workdir }}/source_tablespaces.txt"
+      register: source_tablespace_file
+
+    - name: Fail if source tablespaces were not recorded
+      fail:
+        msg: "Missing {{ workdir }}/source_tablespaces.txt. Run step 3 first."
+      when: source_tablespace_file.content is not defined
+
+    - name: Set source tablespace list
+      set_fact:
+        source_tablespace_list: "{{ (source_tablespace_file.content | b64decode).splitlines() | map('trim') | reject('equalto', '') | map('upper') | unique | list }}"
+
     - name: Discover Oracle Home
       become: true
       become_user: oracle
@@ -98,9 +112,13 @@
         prompt FREE_MB
         select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space
         where tablespace_name=upper('{{ remap_tablespace }}');
+        {% elif source_tablespace_list | length > 0 %}
+        prompt FREE_MB
+        select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space
+        where tablespace_name in ({% for ts in source_tablespace_list %}'{{ ts }}'{% if not loop.last %}, {% endif %}{% endfor %});
         {% else %}
         prompt FREE_MB
-        select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space;
+        select 0 from dual;
         {% endif %}
         select 'DBMS_CLOUD_COUNT=' || count(*) from dba_objects
          where object_name='DBMS_CLOUD' and object_type in ('PACKAGE','PACKAGE BODY') and status='VALID';
@@ -108,20 +126,26 @@
         EOF
       register: target_probe
       changed_when: false
+      failed_when: false
       when: target_type != 'adb'
+
+    - name: Write target ADMIN password file for precheck
+      copy:
+        dest: "{{ workdir }}/target_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['target_adb_admin_pass'] }}"
+      no_log: true
+      when: target_type == 'adb'
 
     - name: Probe target PDB, destination objects, tablespace, and free space on ADB
       shell: |
         set -euo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        PASS=$(cat <<'PWD'
-        {{ hostvars['localhost']['target_adb_admin_pass'] }}
-        PWD
-        )
-        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        sqlplus -s -L /nolog <<EOF
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        sqlplus -s -L /nolog <<EOF 2>&1 | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
         whenever sqlerror exit sql.sqlcode
-        set pages 0 lines 200 feedback off heading off verify off
+        set pages 0 lines 200 feedback off heading off verify off echo off
         connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
         prompt PDB_OPEN
         select open_mode from v\$pdbs where name=(select sys_context('USERENV','CON_NAME') from dual);
@@ -149,15 +173,27 @@
         select nvl(round(sum(bytes)/1024/1024),0) from dba_free_space;
         exit
         EOF
+        RC=${PIPESTATUS[0]}
+        exit $RC
       args:
         executable: /bin/bash
       register: target_probe
       changed_when: false
+      failed_when: false
       when: target_type == 'adb'
 
     - name: Show target probe output
       debug:
         var: target_probe.stdout_lines
+
+    - name: Fail if target probe command failed
+      fail:
+        msg: |
+          Target precheck SQL failed.
+
+          {{ target_probe.stdout | default('') }}
+          {{ target_probe.stderr | default('') }}
+      when: target_probe.rc | default(1) | int != 0
 
     - name: Fail if target PDB is not open
       fail:
@@ -192,16 +228,21 @@
         - remap_tablespace | length > 0
         - "'TABLESPACE|' ~ remap_tablespace ~ '|MISSING' in target_probe.stdout"
 
+    - name: Parse target free MB
+      set_fact:
+        target_free_match: "{{ target_probe.stdout | regex_search('FREE_MB\\s+([0-9]+)', '\\1') }}"
+
+    - name: Fail if target free space was not returned
+      fail:
+        msg: |
+          Target precheck did not return FREE_MB.
+
+          {{ target_probe.stdout }}
+      when: target_free_match is none or (target_free_match | length) == 0
+
     - name: Extract target free MB
       set_fact:
-        target_free_mb: >-
-          {{
-            target_probe.stdout
-            | regex_search('FREE_MB\\s+([0-9]+)', '\\1')
-            | first
-            | default('0')
-            | int
-          }}
+        target_free_mb: "{{ target_free_match | first | int }}"
 
     - name: Show space report
       debug:
@@ -209,6 +250,7 @@
           - "SOURCE_SIZE_MB={{ source_size_mb }}"
           - "TARGET_FREE_MB={{ target_free_mb }}"
           - "REMAP_TABLESPACE={{ remap_tablespace if remap_tablespace | length > 0 else '(unchanged)' }}"
+          - "SOURCE_TABLESPACES={{ source_tablespace_list }}"
 
     - name: Fail if insufficient target space
       fail:

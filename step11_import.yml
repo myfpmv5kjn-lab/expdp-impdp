@@ -59,21 +59,17 @@
     - name: Set import URI prefix
       set_fact:
         import_region: "{{ target_oci_region if cross_region | bool else source_oci_region }}"
-        import_namespace: >-
-          {{
-            (ns_meta.content | b64decode | regex_search('TARGET_NAMESPACE=([^\\n]+)', '\\1') | first | trim)
-            if cross_region | bool
-            else (ns_meta.content | b64decode | regex_search('SOURCE_NAMESPACE=([^\\n]+)', '\\1') | first | trim)
-          }}
+        import_namespace: "{{ (ns_meta.content | b64decode | regex_search('TARGET_NAMESPACE=([^\\n]+)', '\\1') | first | trim) if cross_region | bool else (ns_meta.content | b64decode | regex_search('SOURCE_NAMESPACE=([^\\n]+)', '\\1') | first | trim) }}"
 
     - name: Build dumpfile URI list
       set_fact:
-        dumpfile_uris: >-
-          {{
-            dump_object_list
-            | map('regex_replace', '^(.*)$', 'https://objectstorage.' ~ import_region ~ '.' ~ realm_domain ~ '/n/' ~ import_namespace ~ '/b/' ~ bucket_name ~ '/o/\\1')
-            | list
-          }}
+        dumpfile_uris: "{{ dump_object_list | map('regex_replace', '^(.*)$', 'https://objectstorage.' ~ import_region ~ '.' ~ realm_domain ~ '/n/' ~ import_namespace ~ '/b/' ~ bucket_name ~ '/o/\\1') | list }}"
+
+    - name: Show import dump files
+      debug:
+        msg:
+          - "DUMP_OBJECTS={{ dump_object_list }}"
+          - "DUMPFILE_URIS={{ dumpfile_uris }}"
 
     - name: Discover Oracle Home
       become: true
@@ -84,25 +80,43 @@
       changed_when: false
       when: target_type != 'adb'
 
-    - name: Discover target PDB service name
+    - name: Confirm local OS connection lands in the target PDB
       become: true
       become_user: oracle
       shell: |
+        set -euo pipefail
         export ORACLE_SID={{ target_cdb }}
         export ORACLE_HOME={{ oh.stdout | trim }}
+        export ORACLE_PDB_SID={{ target_pdb }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -s / as sysdba <<EOF
-        set pages 0 feedback off heading off verify off
-        select name from v\$active_services
-        where upper(pdb)=upper('{{ target_pdb }}')
-          and name not like 'SYS$%'
-        order by case when upper(name)=upper('{{ target_pdb }}') then 0 else 1 end, name
-        fetch first 1 rows only;
+        whenever sqlerror exit sql.sqlcode
+        set pages 0 feedback off heading off verify off echo off
+        select 'CON_NAME=' || sys_context('USERENV','CON_NAME') from dual;
         exit
         EOF
-      register: target_service
+      args:
+        executable: /bin/bash
+      register: target_pdb_connect
       changed_when: false
       when: target_type != 'adb'
+
+    - name: Show target PDB connection
+      debug:
+        var: target_pdb_connect.stdout_lines
+      when: target_type != 'adb'
+
+    - name: Fail if local connection is not in the target PDB
+      fail:
+        msg: |
+          Local OS authentication did not land in PDB {{ target_pdb }}.
+          impdp uses ORACLE_SID and ORACLE_PDB_SID, which need the DBMS_SET_PDB logon trigger.
+
+          {{ target_pdb_connect.stdout | default('') }}
+          {{ target_pdb_connect.stderr | default('') }}
+      when:
+        - target_type != 'adb'
+        - ('CON_NAME=' ~ (target_pdb | upper)) not in (target_pdb_connect.stdout | default('') | upper)
 
     - name: Create workdir directory object for import log
       become: true
@@ -118,6 +132,12 @@
         grant read, write on directory {{ directory_name }} to public;
         exit
         EOF
+      register: target_log_directory
+      when: target_type != 'adb'
+
+    - name: Show target import log directory
+      debug:
+        var: target_log_directory.stdout_lines
       when: target_type != 'adb'
 
     - name: Write import parameter file for non-ADB
@@ -135,7 +155,7 @@
           credential={{ credential_name }}
           dumpfile={{ dumpfile_uris | join(',') }}
           directory={{ directory_name }}
-          logfile=impdp.log
+          logfile=impdp_datapump.log
           {% if remap_schema_list | length > 0 %}
           {% for src, dst in schema_remap_pairs.items() %}
           remap_schema={{ src }}:{{ dst }}
@@ -149,77 +169,149 @@
           {% if remap_tablespace | length > 0 %}
           remap_tablespace=%:{{ remap_tablespace }}
           {% endif %}
+      when: target_type != 'adb'
+
+    - name: Show non-ADB import parameter file
+      become: true
+      become_user: oracle
+      shell: cat "{{ workdir }}/impdp.par"
+      register: impdp_par_nonadb
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Show non-ADB import parameter file in Semaphore
+      debug:
+        var: impdp_par_nonadb.stdout_lines
       when: target_type != 'adb'
 
     - name: Run impdp on non-ADB target
       become: true
       become_user: oracle
       shell: |
-        set -euo pipefail
+        set -uo pipefail
         export ORACLE_SID={{ target_cdb }}
         export ORACLE_HOME={{ oh.stdout | trim }}
+        export ORACLE_PDB_SID={{ target_pdb }}
         export PATH=$ORACLE_HOME/bin:$PATH
-        LOG={{ workdir }}/impdp.log
-        rm -f "$LOG"
-        SERVICE={{ target_service.stdout | trim }}
-        impdp userid=\"/ as sysdba\"@${SERVICE} parfile={{ workdir }}/impdp.par > "$LOG" 2>&1
-        RC=$?
+        LOG={{ workdir }}/impdp.stdout.log
+        rm -f "$LOG" "{{ workdir }}/impdp_datapump.log" "{{ workdir }}/impdp.log"
+        set +e
+        printf '\n' | impdp \"/ as sysdba\" parfile={{ workdir }}/impdp.par > "$LOG" 2>&1
+        RC=${PIPESTATUS[1]}
+        set -e
+        echo "IMPDP_RC=${RC}"
+        echo "==== impdp stdout ===="
         cat "$LOG"
-        if [ $RC -ne 0 ]; then
-          exit $RC
-        fi
-        grep -qi "successfully completed" "$LOG"
+        exit 0
       args:
         executable: /bin/bash
       register: impdp_nonadb
       when: target_type != 'adb'
 
-    - name: Write import parameter file for ADB
+    - name: Write target ADMIN password file for ADB import
       copy:
-        dest: "{{ workdir }}/impdp.par"
+        dest: "{{ workdir }}/target_adb_admin.pass"
         mode: "0600"
-        content: |
-          userid=ADMIN/{{ hostvars['localhost']['target_adb_admin_pass'] }}@{{ target_adb_connect_string }}
+        content: "{{ hostvars['localhost']['target_adb_admin_pass'] }}"
+      no_log: true
+      when: target_type == 'adb'
+
+    - name: Write import parameter file for ADB
+      shell: |
+        set -euo pipefail
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        umask 077
+        {
+          printf 'userid=ADMIN/%s@%s\n' "$PASS" "{{ target_adb_connect_string }}"
           {% if export_mode == 'schemas' %}
-          schemas={{ source_schema_list | join(',') }}
+          printf 'schemas=%s\n' "{{ source_schema_list | join(',') }}"
           {% else %}
-          tables={{ source_table_list | join(',') }}
+          printf 'tables=%s\n' "{{ source_table_list | join(',') }}"
           {% endif %}
-          credential={{ credential_name }}
-          dumpfile={{ dumpfile_uris | join(',') }}
+          printf 'credential=%s\n' "{{ credential_name }}"
+          printf 'dumpfile=%s\n' "{{ dumpfile_uris | join(',') }}"
           {% if remap_schema_list | length > 0 %}
           {% for src, dst in schema_remap_pairs.items() %}
-          remap_schema={{ src }}:{{ dst }}
+          printf 'remap_schema=%s\n' "{{ src }}:{{ dst }}"
           {% endfor %}
           {% endif %}
           {% if remap_table_list | length > 0 %}
           {% for src, dst in (source_table_list | zip(effective_remap_table_list) | list) %}
-          remap_table={{ src }}:{{ dst }}
+          printf 'remap_table=%s\n' "{{ src }}:{{ dst }}"
           {% endfor %}
           {% endif %}
           {% if remap_tablespace | length > 0 %}
-          remap_tablespace=%:{{ remap_tablespace }}
+          printf 'remap_tablespace=%s\n' "%:{{ remap_tablespace }}"
           {% endif %}
-      no_log: true
+        } > "{{ workdir }}/impdp.par"
+      args:
+        executable: /bin/bash
+      when: target_type == 'adb'
+
+    - name: Show ADB import parameter file without the password
+      shell: |
+        set -euo pipefail
+        sed -E 's#^userid=ADMIN/.*@#userid=ADMIN/********@#' "{{ workdir }}/impdp.par"
+      args:
+        executable: /bin/bash
+      register: impdp_par_adb
+      changed_when: false
+      when: target_type == 'adb'
+
+    - name: Show ADB import parameter file in Semaphore
+      debug:
+        var: impdp_par_adb.stdout_lines
       when: target_type == 'adb'
 
     - name: Run impdp on ADB from the target bastion
       shell: |
-        set -euo pipefail
+        set -uo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        LOG={{ workdir }}/impdp.log
-        rm -f "$LOG"
+        LOG={{ workdir }}/impdp.stdout.log
+        rm -f "$LOG" "{{ workdir }}/impdp.log"
+        set +e
         impdp parfile={{ workdir }}/impdp.par > "$LOG" 2>&1
         RC=$?
-        cat "$LOG"
+        set -e
         rm -f {{ workdir }}/impdp.par
-        if [ $RC -ne 0 ]; then
-          exit $RC
-        fi
-        grep -qi "successfully completed" "$LOG"
+        echo "IMPDP_RC=${RC}"
+        exit 0
       args:
         executable: /bin/bash
       register: impdp_adb
+      when: target_type == 'adb'
+
+    - name: Build full import log
+      become: "{{ target_type != 'adb' }}"
+      shell: |
+        set -euo pipefail
+        {
+          echo "==== impdp stdout ===="
+          cat "{{ workdir }}/impdp.stdout.log" 2>/dev/null || true
+          echo
+          echo "==== impdp Data Pump log ===="
+          cat "{{ workdir }}/impdp_datapump.log" 2>/dev/null || true
+        } > "{{ workdir }}/impdp.log"
+        chmod 644 "{{ workdir }}/impdp.log" || true
+      args:
+        executable: /bin/bash
+      when: target_type != 'adb'
+
+    - name: Build full ADB import log
+      shell: |
+        set -euo pipefail
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        python3 - "{{ workdir }}/impdp.stdout.log" "{{ workdir }}/impdp.log" "$PASS" <<'PY'
+        import sys, os
+        src, dest, secret = sys.argv[1], sys.argv[2], sys.argv[3]
+        text = open(src, errors="replace").read() if os.path.exists(src) else ""
+        if secret:
+            text = text.replace(secret, "********")
+        open(dest, "w").write("==== impdp stdout ====\n" + text)
+        PY
+        rm -f "{{ workdir }}/target_adb_admin.pass"
+      args:
+        executable: /bin/bash
       when: target_type == 'adb'
 
     - name: Read import log
@@ -228,7 +320,7 @@
         src: "{{ workdir }}/impdp.log"
       register: impdp_log
 
-    - name: Show import log
+    - name: Show full import log
       debug:
         var: impdp_log.content | b64decode
 
@@ -239,9 +331,10 @@
 
           {{ impdp_log.content | b64decode }}
       when: >-
-        (target_type != 'adb' and impdp_nonadb.rc | default(1) | int != 0)
-        or (target_type == 'adb' and impdp_adb.rc | default(1) | int != 0)
+        (target_type != 'adb' and 'IMPDP_RC=0' not in (impdp_nonadb.stdout | default('')))
+        or (target_type == 'adb' and 'IMPDP_RC=0' not in (impdp_adb.stdout | default('')))
         or ('successfully completed' not in ((impdp_log.content | b64decode) | lower))
+        or ((impdp_log.content | b64decode) is search('(?i)completed with [0-9]+ error'))
 
     - name: Import completed
       debug:

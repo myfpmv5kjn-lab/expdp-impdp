@@ -93,6 +93,10 @@
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
                nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${NAME}')),'0')
         from dba_users where username=upper('${NAME}');
+        select 'SRCTS|' || tablespace_name
+        from dba_segments
+        where owner=upper('${NAME}') and tablespace_name is not null
+        group by tablespace_name;
         SQL
             else
               OWNER=${NAME%%.*}
@@ -102,6 +106,16 @@
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
                nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
+        select 'SRCTS|' || tablespace_name
+        from dba_segments
+        where owner=upper('${OWNER}')
+          and tablespace_name is not null
+          and (
+            segment_name=upper('${TAB}')
+            or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+            or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+          )
+        group by tablespace_name;
         SQL
             fi
           done < "$LIST"
@@ -114,21 +128,26 @@
         executable: /bin/bash
       register: source_probe
       changed_when: false
+      failed_when: false
       when: source_type != 'adb'
+
+    - name: Write source ADMIN password file for precheck
+      copy:
+        dest: "{{ workdir }}/source_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['source_adb_admin_pass'] }}"
+      no_log: true
+      when: source_type == 'adb'
 
     - name: Probe source PDB, objects, and size on ADB
       shell: |
         set -euo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        PASS=$(cat <<'PWD'
-        {{ hostvars['localhost']['source_adb_admin_pass'] }}
-        PWD
-        )
-        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         LIST={{ workdir }}/source_objects.txt
         {
           echo "whenever sqlerror exit sql.sqlcode"
-          echo "set pages 0 lines 200 feedback off heading off verify off"
+          echo "set pages 0 lines 200 feedback off heading off verify off echo off"
           echo "connect ADMIN/\"${PASS}\"@{{ source_adb_connect_string }}"
           echo "prompt PDB_OPEN"
           echo "select open_mode from v\$pdbs where name=(select sys_context('USERENV','CON_NAME') from dual);"
@@ -144,6 +163,10 @@
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
                nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${NAME}')),'0')
         from dba_users where username=upper('${NAME}');
+        select 'SRCTS|' || tablespace_name
+        from dba_segments
+        where owner=upper('${NAME}') and tablespace_name is not null
+        group by tablespace_name;
         SQL
             else
               OWNER=${NAME%%.*}
@@ -153,6 +176,16 @@
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
                nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
+        select 'SRCTS|' || tablespace_name
+        from dba_segments
+        where owner=upper('${OWNER}')
+          and tablespace_name is not null
+          and (
+            segment_name=upper('${TAB}')
+            or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+            or segment_name in (select segment_name from dba_lobs where owner=upper('${OWNER}') and table_name=upper('${TAB}'))
+          )
+        group by tablespace_name;
         SQL
             fi
           done < "$LIST"
@@ -160,16 +193,26 @@
           echo "prompt VERSION"
           echo "select version from v\$instance;"
           echo "exit"
-        } | sqlplus -s -L /nolog
+        } | sqlplus -s -L /nolog 2>&1 | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
       args:
         executable: /bin/bash
       register: source_probe
       changed_when: false
+      failed_when: false
       when: source_type == 'adb'
 
     - name: Show source probe output
       debug:
         var: source_probe.stdout_lines
+
+    - name: Fail if source probe command failed
+      fail:
+        msg: |
+          Source precheck SQL failed.
+
+          {{ source_probe.stdout | default('') }}
+          {{ source_probe.stderr | default('') }}
+      when: source_probe.rc | default(1) | int != 0
 
     - name: Fail if source PDB is not open
       fail:
@@ -187,16 +230,28 @@
           {{ source_probe.stdout }}
       when: "'|MISSING|' in source_probe.stdout"
 
+    - name: Fail if a source size line could not be parsed
+      fail:
+        msg: |
+          Source precheck returned a schema or table line without a size.
+
+          {{ source_probe.stdout }}
+      when: (source_probe.stdout_lines | map('trim') | select('match', '^(SCHEMA|TABLE)\\|') | reject('match', '^.*\\|[0-9]+$') | list | length) > 0
+
     - name: Record source size
       set_fact:
-        source_size_mb: >-
-          {{
-            source_probe.stdout_lines
-            | select('match', '^(SCHEMA|TABLE)\\|')
-            | map('regex_replace', '^.*\\|([0-9]+)$', '\\1')
-            | map('int')
-            | sum
-          }}
+        source_size_mb: "{{ source_probe.stdout_lines | map('trim') | select('match', '^(SCHEMA|TABLE)\\|') | map('regex_replace', '^.*\\|([0-9]+)$', '\\1') | map('int') | sum }}"
+        source_tablespace_list: "{{ source_probe.stdout_lines | map('trim') | select('match', '^SRCTS\\|') | map('regex_replace', '^SRCTS\\|', '') | map('upper') | unique | list }}"
+
+    - name: Fail if a recorded source tablespace name is invalid
+      fail:
+        msg: "Invalid source tablespace '{{ item }}' returned by precheck."
+      loop: "{{ source_tablespace_list }}"
+      when: item is not match('^[A-Z][A-Z0-9_$#]*$')
+
+    - name: Show source tablespaces
+      debug:
+        var: source_tablespace_list
 
     - name: Persist source size on source host
       become: "{{ source_type != 'adb' }}"
@@ -224,6 +279,32 @@
         content: "{{ source_size_mb }}\n"
       when: hostvars['localhost']['target_type'] != 'adb'
 
+    - name: Persist source tablespaces on source host
+      become: "{{ source_type != 'adb' }}"
+      copy:
+        dest: "{{ workdir }}/source_tablespaces.txt"
+        mode: "0644"
+        content: "{{ source_tablespace_list | join('\n') }}\n"
+
+    - name: Persist source tablespaces on ADB target host
+      delegate_to: target_db
+      copy:
+        dest: "{{ workdir }}/source_tablespaces.txt"
+        mode: "0644"
+        content: "{{ source_tablespace_list | join('\n') }}\n"
+      when: hostvars['localhost']['target_type'] == 'adb'
+
+    - name: Persist source tablespaces on non-ADB target host
+      delegate_to: target_db
+      become: true
+      copy:
+        dest: "{{ workdir }}/source_tablespaces.txt"
+        owner: oracle
+        group: oinstall
+        mode: "0644"
+        content: "{{ source_tablespace_list | join('\n') }}\n"
+      when: hostvars['localhost']['target_type'] != 'adb'
+
     - name: Check expdp_dir_path base exists on filesystem
       become: true
       stat:
@@ -246,6 +327,16 @@
       shell: df -Pm "{{ expdp_dir_base }}" | awk 'NR==2 {print $4}'
       register: fs_free
       changed_when: false
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Show filesystem export space
+      debug:
+        msg:
+          - "EXPORT_PATH={{ expdp_dir_base }}"
+          - "FREE_MB={{ fs_free.stdout | trim }}"
+          - "REQUIRED_MB={{ source_size_mb }}"
       when:
         - use_expdp_dir | bool
         - not (expdp_is_asm | bool)
@@ -327,6 +418,12 @@
         grant read, write on directory {{ directory_name }} to public;
         exit
         EOF
+      register: source_export_directory
+      when: use_expdp_dir | bool
+
+    - name: Show export directory object
+      debug:
+        var: source_export_directory.stdout_lines
       when: use_expdp_dir | bool
 
     - name: Confirm DBMS_CLOUD and Object Store library on non-ADB URI export

@@ -45,6 +45,11 @@
       changed_when: false
       when: not (use_expdp_dir | bool)
 
+    - name: Show source bucket dump objects
+      debug:
+        var: listed_dumps.stdout_lines
+      when: not (use_expdp_dir | bool)
+
     - name: Persist dump object list from URI export
       copy:
         dest: "{{ workdir }}/dump_objects.txt"

@@ -201,7 +201,7 @@ Runs on every start, including a restart.
    Runs only when `expdp_dir_path` is empty. Create a temporary auth token with the bastion CLI, then create the source DBMS_CLOUD credential named from `reference_remedy`. ADB does this as ADMIN. Non-ADB does this on the source database. If `expdp_dir_path` is filled, skip this step.
 
 7. **Export**  
-   Run `expdp` for `source_schemas` or `source_tables`. Write the log to `/tmp/<reference_remedy>/`. If `expdp_dir_path` is filled, write the dump files to `<expdp_dir_path>/<reference_remedy>/`. If it is empty, write the dump files directly to the source bucket URI with the source credential. Fail the step if Data Pump reports errors.
+   Run `expdp` for `source_schemas` or `source_tables`. Non-ADB connects locally with OS authentication and `ORACLE_PDB_SID` set to `source_pdb`. Write the log to `/tmp/<reference_remedy>/` and print the full log in the Semaphore task output. If `expdp_dir_path` is filled, write the dump files to `<expdp_dir_path>/<reference_remedy>/`. If it is empty, write the dump files directly to the source bucket URI with the source credential. Fail the step if Data Pump reports errors.
 
 8. **Copy export files to bucket**  
    Runs only when `expdp_dir_path` is filled. Otherwise skip this step. Copy the dump files from `<expdp_dir_path>/<reference_remedy>/` to the source bucket. If that path is ASM, read the files on the source host first, then upload them.
@@ -213,7 +213,7 @@ Runs on every start, including a restart.
     Required for ADB and non-ADB, because import reads from the bucket. Create a temporary auth token with the bastion CLI, then create the target DBMS_CLOUD credential named from `reference_remedy`.
 
 11. **Import**  
-    Run `impdp` from the bucket with the target credential. Same-region runs read the source bucket. Cross-region runs read the target bucket. Apply `remap_schema`, `remap_table`, and `remap_tablespace` when those fields are filled. Write the log to `/tmp/<reference_remedy>/`. Fail the step if Data Pump reports errors.
+    Run `impdp` from the bucket with the target credential. Non-ADB connects locally with OS authentication and `ORACLE_PDB_SID` set to `target_pdb`. Same-region runs read the source bucket. Cross-region runs read the target bucket. Apply `remap_schema`, `remap_table`, and `remap_tablespace` when those fields are filled. Write the log to `/tmp/<reference_remedy>/` and print the full log in the Semaphore task output. Fail the step if Data Pump reports errors.
 
 12. **Cleanup**  
     Drop the temporary DBMS_CLOUD credentials and delete the temporary auth tokens created for this run. Delete wallets, `/tmp/<reference_remedy>/`, dump objects, the replication policy, and the temporary buckets. If `expdp_dir_path` was used, also delete `<expdp_dir_path>/<reference_remedy>/` and its Oracle directory object.

@@ -88,7 +88,7 @@
 
   tasks:
     - name: Write survey metadata for restart
-      become: true
+      become: "{{ (inventory_hostname == 'source_db' and hostvars['localhost']['source_type'] != 'adb') or (inventory_hostname == 'target_db' and hostvars['localhost']['target_type'] != 'adb') }}"
       copy:
         dest: "{{ workdir }}/survey.txt"
         mode: "0644"

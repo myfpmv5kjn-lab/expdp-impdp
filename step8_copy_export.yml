@@ -53,6 +53,13 @@
         - use_expdp_dir | bool
         - not (expdp_is_asm | bool)
 
+    - name: Show filesystem dump staging
+      debug:
+        var: stage_fs_dumps.stdout_lines
+      when:
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
     - name: Read ASM dump files on the source host
       become: true
       become_user: grid
@@ -81,6 +88,13 @@
       args:
         executable: /bin/bash
       register: stage_asm_dumps
+      when:
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Show ASM dump staging
+      debug:
+        var: stage_asm_dumps.stdout_lines
       when:
         - use_expdp_dir | bool
         - expdp_is_asm | bool
@@ -170,6 +184,12 @@
       args:
         executable: /bin/bash
       loop: "{{ local_dumps.files | default([]) }}"
+      register: uploaded_dumps
+      when: use_expdp_dir | bool
+
+    - name: Show dump upload output
+      debug:
+        var: uploaded_dumps.results
       when: use_expdp_dir | bool
 
     - name: Record uploaded dump objects

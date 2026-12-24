@@ -141,11 +141,21 @@
         rm -f "{{ workdir }}/source_wallet.zip"
         test -f "{{ wallet_dir }}/tnsnames.ora"
         grep -qi "{{ source_adb_connect_string }}" "{{ wallet_dir }}/tnsnames.ora"
+        echo "WALLET_READY={{ wallet_dir }}"
+        grep -i "{{ source_adb_connect_string }}" "{{ wallet_dir }}/tnsnames.ora" | head -1
       args:
         executable: /bin/bash
+      register: source_wallet_download
       when:
         - source_type == 'adb'
         - "'REUSE_WALLET=NO' in source_wallet_reuse.stdout"
+
+    - name: Show source wallet download
+      debug:
+        var: source_wallet_download.stdout_lines
+      when:
+        - source_type == 'adb'
+        - source_wallet_download is not skipped
 
     - name: Confirm reused source wallet
       debug:
@@ -154,31 +164,50 @@
         - source_type == 'adb'
         - "'REUSE_WALLET=YES' in (source_wallet_reuse.stdout | default(''))"
 
+    - name: Write source ADMIN password file
+      copy:
+        dest: "{{ workdir }}/source_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['source_adb_admin_pass'] }}"
+      no_log: true
+      when: source_type == 'adb'
+
     - name: Test source ADMIN connection
       shell: |
         set -euo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        PASS=$(cat <<'PWD'
-        {{ hostvars['localhost']['source_adb_admin_pass'] }}
-        PWD
-        )
-        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        sqlplus -s -L /nolog <<EOF
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        OUT=$(sqlplus -s -L /nolog <<EOF
         whenever sqlerror exit sql.sqlcode
-        set pages 0 feedback off heading off verify off
+        set pages 0 feedback off heading off verify off echo off
         connect ADMIN/"${PASS}"@{{ source_adb_connect_string }}
         select 'ADMIN_OK' from dual;
         exit
         EOF
+        2>&1
+        )
+        RC=$?
+        set -e
+        printf '%s\n' "$OUT" | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
+        exit $RC
       args:
         executable: /bin/bash
       register: source_admin_test
-      no_log: true
+      when: source_type == 'adb'
+
+    - name: Show source ADMIN connection test
+      debug:
+        var: source_admin_test.stdout_lines
       when: source_type == 'adb'
 
     - name: Fail if source ADMIN connection failed
       fail:
-        msg: "Source ADMIN connection failed for {{ source_adb_connect_string }}"
+        msg: |
+          Source ADMIN connection failed for {{ source_adb_connect_string }}
+
+          {{ source_admin_test.stdout | default('') }}
+          {{ source_admin_test.stderr | default('') }}
       when:
         - source_type == 'adb'
         - source_admin_test.rc != 0 or ('ADMIN_OK' not in (source_admin_test.stdout | default('')))

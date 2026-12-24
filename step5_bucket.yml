@@ -27,6 +27,10 @@
       register: source_ns
       changed_when: false
 
+    - name: Show source namespace lookup
+      debug:
+        var: source_ns.stdout_lines
+
     - name: Fail if source CLI, profile, or namespace lookup failed
       fail:
         msg: |
@@ -133,6 +137,11 @@
       changed_when: false
       when: cross_region | bool
 
+    - name: Show target namespace lookup
+      debug:
+        var: target_ns.stdout_lines
+      when: cross_region | bool
+
     - name: Fail if target CLI, profile, or namespace lookup failed
       fail:
         msg: |
@@ -177,6 +186,11 @@
       args:
         executable: /bin/bash
       register: target_bucket
+      when: cross_region | bool
+
+    - name: Show target bucket
+      debug:
+        var: target_bucket.stdout_lines
       when: cross_region | bool
 
     - name: Fail if target bucket is not available
@@ -271,6 +285,11 @@
       register: replication_list
       when: cross_region | bool
 
+    - name: Show replication policy lookup
+      debug:
+        var: replication_list.stdout_lines
+      when: cross_region | bool
+
     - name: Parse replication reuse
       shell: |
         set -euo pipefail
@@ -310,6 +329,13 @@
       when:
         - cross_region | bool
         - "'REUSE_POLICY=NO' in replication_reuse.stdout"
+
+    - name: Show replication policy result
+      debug:
+        msg:
+          - "{{ replication_reuse.stdout | default('') }}"
+          - "{{ replication_create.stdout | default('') }}"
+      when: cross_region | bool
 
     - name: Persist replication policy metadata
       copy:

@@ -141,11 +141,21 @@
         rm -f "{{ workdir }}/target_wallet.zip"
         test -f "{{ wallet_dir }}/tnsnames.ora"
         grep -qi "{{ target_adb_connect_string }}" "{{ wallet_dir }}/tnsnames.ora"
+        echo "WALLET_READY={{ wallet_dir }}"
+        grep -i "{{ target_adb_connect_string }}" "{{ wallet_dir }}/tnsnames.ora" | head -1
       args:
         executable: /bin/bash
+      register: target_wallet_download
       when:
         - target_type == 'adb'
         - "'REUSE_WALLET=NO' in target_wallet_reuse.stdout"
+
+    - name: Show target wallet download
+      debug:
+        var: target_wallet_download.stdout_lines
+      when:
+        - target_type == 'adb'
+        - target_wallet_download is not skipped
 
     - name: Confirm reused target wallet
       debug:
@@ -154,31 +164,50 @@
         - target_type == 'adb'
         - "'REUSE_WALLET=YES' in (target_wallet_reuse.stdout | default(''))"
 
+    - name: Write target ADMIN password file
+      copy:
+        dest: "{{ workdir }}/target_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['target_adb_admin_pass'] }}"
+      no_log: true
+      when: target_type == 'adb'
+
     - name: Test target ADMIN connection
       shell: |
         set -euo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        PASS=$(cat <<'PWD'
-        {{ hostvars['localhost']['target_adb_admin_pass'] }}
-        PWD
-        )
-        PASS=$(printf '%s' "$PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-        sqlplus -s -L /nolog <<EOF
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        OUT=$(sqlplus -s -L /nolog <<EOF
         whenever sqlerror exit sql.sqlcode
-        set pages 0 feedback off heading off verify off
+        set pages 0 feedback off heading off verify off echo off
         connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
         select 'ADMIN_OK' from dual;
         exit
         EOF
+        2>&1
+        )
+        RC=$?
+        set -e
+        printf '%s\n' "$OUT" | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
+        exit $RC
       args:
         executable: /bin/bash
       register: target_admin_test
-      no_log: true
+      when: target_type == 'adb'
+
+    - name: Show target ADMIN connection test
+      debug:
+        var: target_admin_test.stdout_lines
       when: target_type == 'adb'
 
     - name: Fail if target ADMIN connection failed
       fail:
-        msg: "Target ADMIN connection failed for {{ target_adb_connect_string }}"
+        msg: |
+          Target ADMIN connection failed for {{ target_adb_connect_string }}
+
+          {{ target_admin_test.stdout | default('') }}
+          {{ target_admin_test.stderr | default('') }}
       when:
         - target_type == 'adb'
         - target_admin_test.rc != 0 or ('ADMIN_OK' not in (target_admin_test.stdout | default('')))

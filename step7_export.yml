@@ -32,8 +32,12 @@
 
     - name: Set dump URI prefix
       set_fact:
-        dump_uri_prefix: >-
-          https://objectstorage.{{ source_oci_region }}.{{ realm_domain }}/n/{{ (bucket_meta.content | b64decode | regex_search('SOURCE_NAMESPACE=([^\\n]+)', '\\1') | first | trim) }}/b/{{ bucket_name }}/o/{{ reference_remedy }}
+        dump_uri_prefix: "https://objectstorage.{{ source_oci_region }}.{{ realm_domain }}/n/{{ (bucket_meta.content | b64decode | regex_search('SOURCE_NAMESPACE=([^\\n]+)', '\\1') | first | trim) }}/b/{{ bucket_name }}/o/{{ reference_remedy }}"
+      when: not (use_expdp_dir | bool)
+
+    - name: Show export dump URI prefix
+      debug:
+        var: dump_uri_prefix
       when: not (use_expdp_dir | bool)
 
     - name: Discover Oracle Home
@@ -52,32 +56,43 @@
         - source_type != 'adb'
         - oh.stdout | trim == ""
 
-    - name: Discover source PDB service name
+    - name: Confirm local OS connection lands in the source PDB
       become: true
       become_user: oracle
       shell: |
+        set -euo pipefail
         export ORACLE_SID={{ source_cdb }}
         export ORACLE_HOME={{ oh.stdout | trim }}
+        export ORACLE_PDB_SID={{ source_pdb }}
         export PATH=$ORACLE_HOME/bin:$PATH
         sqlplus -s / as sysdba <<EOF
-        set pages 0 feedback off heading off verify off
-        select name from v\$active_services
-        where upper(pdb)=upper('{{ source_pdb }}')
-          and name not like 'SYS$%'
-        order by case when upper(name)=upper('{{ source_pdb }}') then 0 else 1 end, name
-        fetch first 1 rows only;
+        whenever sqlerror exit sql.sqlcode
+        set pages 0 feedback off heading off verify off echo off
+        select 'CON_NAME=' || sys_context('USERENV','CON_NAME') from dual;
         exit
         EOF
-      register: source_service
+      args:
+        executable: /bin/bash
+      register: source_pdb_connect
       changed_when: false
       when: source_type != 'adb'
 
-    - name: Fail if source PDB service was not found
+    - name: Show source PDB connection
+      debug:
+        var: source_pdb_connect.stdout_lines
+      when: source_type != 'adb'
+
+    - name: Fail if local connection is not in the source PDB
       fail:
-        msg: "Could not find a service for PDB {{ source_pdb }}"
+        msg: |
+          Local OS authentication did not land in PDB {{ source_pdb }}.
+          expdp uses ORACLE_SID and ORACLE_PDB_SID, which need the DBMS_SET_PDB logon trigger.
+
+          {{ source_pdb_connect.stdout | default('') }}
+          {{ source_pdb_connect.stderr | default('') }}
       when:
         - source_type != 'adb'
-        - source_service.stdout | trim | length == 0
+        - ('CON_NAME=' ~ (source_pdb | upper)) not in (source_pdb_connect.stdout | default('') | upper)
 
     - name: Write export parameter file for non-ADB
       become: true
@@ -94,12 +109,12 @@
           {% if use_expdp_dir | bool %}
           directory={{ directory_name }}
           dumpfile={{ reference_remedy }}_%U.dmp
-          logfile={{ directory_name }}:expdp.log
+          logfile={{ directory_name }}:expdp_datapump.log
           {% else %}
           credential={{ credential_name }}
           dumpfile={{ dump_uri_prefix }}_%U.dmp
           directory={{ directory_name | default('DATA_PUMP_DIR') }}
-          logfile=expdp.log
+          logfile=expdp_datapump.log
           {% endif %}
       when: source_type != 'adb'
 
@@ -117,6 +132,14 @@
         grant read, write on directory {{ directory_name }} to public;
         exit
         EOF
+      register: source_log_directory
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Show source export log directory
+      debug:
+        var: source_log_directory.stdout_lines
       when:
         - source_type != 'adb'
         - not (use_expdp_dir | bool)
@@ -136,77 +159,173 @@
           credential={{ credential_name }}
           dumpfile={{ dump_uri_prefix }}_%U.dmp
           directory={{ directory_name }}
-          logfile=expdp.log
+          logfile=expdp_datapump.log
       when:
         - source_type != 'adb'
         - not (use_expdp_dir | bool)
+
+    - name: Show non-ADB export parameter file
+      become: true
+      become_user: oracle
+      shell: cat "{{ workdir }}/expdp.par"
+      register: expdp_par_nonadb
+      changed_when: false
+      when: source_type != 'adb'
+
+    - name: Show non-ADB export parameter file in Semaphore
+      debug:
+        var: expdp_par_nonadb.stdout_lines
+      when: source_type != 'adb'
 
     - name: Run expdp on non-ADB source
       become: true
       become_user: oracle
       shell: |
-        set -euo pipefail
+        set -uo pipefail
         export ORACLE_SID={{ source_cdb }}
         export ORACLE_HOME={{ oh.stdout | trim }}
+        export ORACLE_PDB_SID={{ source_pdb }}
         export PATH=$ORACLE_HOME/bin:$PATH
-        LOG={{ workdir }}/expdp.log
-        rm -f "$LOG"
-        SERVICE={{ source_service.stdout | trim }}
-        expdp userid=\"/ as sysdba\"@${SERVICE} parfile={{ workdir }}/expdp.par > "$LOG" 2>&1
-        RC=$?
+        LOG={{ workdir }}/expdp.stdout.log
+        rm -f "$LOG" "{{ workdir }}/expdp_datapump.log" "{{ workdir }}/expdp.log"
+        set +e
+        printf '\n' | expdp \"/ as sysdba\" parfile={{ workdir }}/expdp.par > "$LOG" 2>&1
+        RC=${PIPESTATUS[1]}
+        set -e
+        echo "EXPDP_RC=${RC}"
+        echo "==== expdp stdout ===="
         cat "$LOG"
-        if [ $RC -ne 0 ]; then
-          exit $RC
-        fi
-        grep -qi "successfully completed" "$LOG"
+        exit 0
       args:
         executable: /bin/bash
       register: expdp_nonadb
       when: source_type != 'adb'
 
-    - name: Write export parameter file for ADB
+    - name: Write source ADMIN password file for ADB export
       copy:
-        dest: "{{ workdir }}/expdp.par"
+        dest: "{{ workdir }}/source_adb_admin.pass"
         mode: "0600"
-        content: |
-          userid=ADMIN/{{ hostvars['localhost']['source_adb_admin_pass'] }}@{{ source_adb_connect_string }}
-          {% if export_mode == 'schemas' %}
-          schemas={{ source_schema_list | join(',') }}
-          {% else %}
-          tables={{ source_table_list | join(',') }}
-          {% endif %}
-          credential={{ credential_name }}
-          dumpfile={{ dump_uri_prefix | default('') }}_%U.dmp
+        content: "{{ hostvars['localhost']['source_adb_admin_pass'] }}"
       no_log: true
+      when: source_type == 'adb'
+
+    - name: Write export parameter file for ADB
+      shell: |
+        set -euo pipefail
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        umask 077
+        {
+          printf 'userid=ADMIN/%s@%s\n' "$PASS" "{{ source_adb_connect_string }}"
+          {% if export_mode == 'schemas' %}
+          printf 'schemas=%s\n' "{{ source_schema_list | join(',') }}"
+          {% else %}
+          printf 'tables=%s\n' "{{ source_table_list | join(',') }}"
+          {% endif %}
+          printf 'credential=%s\n' "{{ credential_name }}"
+          printf 'dumpfile=%s\n' "{{ dump_uri_prefix | default('') }}_%U.dmp"
+        } > "{{ workdir }}/expdp.par"
+      args:
+        executable: /bin/bash
+      when: source_type == 'adb'
+
+    - name: Show ADB export parameter file without the password
+      shell: |
+        set -euo pipefail
+        sed -E 's#^userid=ADMIN/.*@#userid=ADMIN/********@#' "{{ workdir }}/expdp.par"
+      args:
+        executable: /bin/bash
+      register: expdp_par_adb
+      changed_when: false
+      when: source_type == 'adb'
+
+    - name: Show ADB export parameter file in Semaphore
+      debug:
+        var: expdp_par_adb.stdout_lines
       when: source_type == 'adb'
 
     - name: Run expdp on ADB from the source bastion
       shell: |
-        set -euo pipefail
+        set -uo pipefail
         export TNS_ADMIN="{{ wallet_dir }}"
-        LOG={{ workdir }}/expdp.log
-        rm -f "$LOG"
+        LOG={{ workdir }}/expdp.stdout.log
+        rm -f "$LOG" "{{ workdir }}/expdp.log"
+        set +e
         expdp parfile={{ workdir }}/expdp.par > "$LOG" 2>&1
         RC=$?
-        cat "$LOG"
+        set -e
         rm -f {{ workdir }}/expdp.par
-        if [ $RC -ne 0 ]; then
-          exit $RC
-        fi
-        grep -qi "successfully completed" "$LOG"
+        echo "EXPDP_RC=${RC}"
+        exit 0
       args:
         executable: /bin/bash
       register: expdp_adb
       when: source_type == 'adb'
 
-    - name: Copy non-ADB export log into workdir when directory export was used
+    - name: Collect filesystem Data Pump export log
       become: true
       become_user: oracle
       shell: |
-        if [ -f "{{ workdir }}/expdp.log" ]; then
-          echo "LOG={{ workdir }}/expdp.log"
+        set -euo pipefail
+        if [ -f "{{ expdp_full_path }}/expdp_datapump.log" ]; then
+          cp -a "{{ expdp_full_path }}/expdp_datapump.log" "{{ workdir }}/expdp_datapump.log"
+          chmod 644 "{{ workdir }}/expdp_datapump.log"
         fi
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Collect ASM Data Pump export log
+      become: true
+      shell: |
+        set -euo pipefail
+        export ORACLE_SID=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f1)
+        export ORACLE_HOME=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f2)
+        export PATH=$ORACLE_HOME/bin:$PATH
+        if asmcmd ls "{{ expdp_full_path }}/expdp_datapump.log" >/dev/null 2>&1; then
+          asmcmd cp "{{ expdp_full_path }}/expdp_datapump.log" "{{ workdir }}/expdp_datapump.log"
+          chown oracle:oinstall "{{ workdir }}/expdp_datapump.log" || true
+          chmod 644 "{{ workdir }}/expdp_datapump.log" || true
+        fi
+      args:
+        executable: /bin/bash
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+
+    - name: Build full export log
+      become: "{{ source_type != 'adb' }}"
+      shell: |
+        set -euo pipefail
+        {
+          echo "==== expdp stdout ===="
+          cat "{{ workdir }}/expdp.stdout.log" 2>/dev/null || true
+          echo
+          echo "==== expdp Data Pump log ===="
+          cat "{{ workdir }}/expdp_datapump.log" 2>/dev/null || true
+        } > "{{ workdir }}/expdp.log"
+        chmod 644 "{{ workdir }}/expdp.log" || true
+      args:
+        executable: /bin/bash
       when: source_type != 'adb'
+
+    - name: Build full ADB export log
+      shell: |
+        set -euo pipefail
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        python3 - "{{ workdir }}/expdp.stdout.log" "{{ workdir }}/expdp.log" "$PASS" <<'PY'
+        import sys
+        src, dest, secret = sys.argv[1], sys.argv[2], sys.argv[3]
+        text = open(src, errors="replace").read() if __import__("os").path.exists(src) else ""
+        if secret:
+            text = text.replace(secret, "********")
+        open(dest, "w").write("==== expdp stdout ====\n" + text)
+        PY
+        rm -f "{{ workdir }}/source_adb_admin.pass"
+      args:
+        executable: /bin/bash
+      when: source_type == 'adb'
 
     - name: Read export log
       become: "{{ source_type != 'adb' }}"
@@ -214,7 +333,7 @@
         src: "{{ workdir }}/expdp.log"
       register: expdp_log
 
-    - name: Show export log
+    - name: Show full export log
       debug:
         var: expdp_log.content | b64decode
 
@@ -225,10 +344,10 @@
 
           {{ expdp_log.content | b64decode }}
       when: >-
-        (source_type != 'adb' and expdp_nonadb.rc | default(1) | int != 0)
-        or (source_type == 'adb' and expdp_adb.rc | default(1) | int != 0)
+        (source_type != 'adb' and 'EXPDP_RC=0' not in (expdp_nonadb.stdout | default('')))
+        or (source_type == 'adb' and 'EXPDP_RC=0' not in (expdp_adb.stdout | default('')))
         or ('successfully completed' not in ((expdp_log.content | b64decode) | lower))
-        or ('ORA-' in (expdp_log.content | b64decode) and 'successfully completed' not in ((expdp_log.content | b64decode) | lower))
+        or ((expdp_log.content | b64decode) is search('(?i)completed with [0-9]+ error'))
 
     - name: Persist dump file prefix
       become: "{{ source_type != 'adb' }}"
