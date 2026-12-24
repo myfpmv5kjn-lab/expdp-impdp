@@ -23,9 +23,7 @@
       file:
         path: "{{ workdir }}/dumps"
         state: directory
-        owner: oracle
-        group: oinstall
-        mode: "0755"
+        mode: "0777"
       when: use_expdp_dir | bool
 
     - name: Copy filesystem dump files into staging
@@ -46,6 +44,7 @@
           echo "No dump files found in $SRC"
           exit 1
         fi
+        chmod 644 "$DEST"/*.dmp
         ls -l "$DEST"
       args:
         executable: /bin/bash
@@ -102,6 +101,7 @@
         - (staged_dumps.files | default([]) | length) == 0
 
     - name: Fetch staged dump files to Semaphore
+      become: true
       fetch:
         src: "{{ item.path }}"
         dest: "/tmp/{{ reference_remedy }}/dumps/"

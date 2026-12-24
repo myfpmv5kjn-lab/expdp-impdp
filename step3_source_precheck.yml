@@ -100,7 +100,7 @@
               cat <<SQL
         select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
-               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and segment_name=upper('${TAB}')),'0')
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
         SQL
             fi
@@ -151,7 +151,7 @@
               cat <<SQL
         select 'TABLE|' || upper('${OWNER}') || '.' || upper('${TAB}') || '|' ||
                case when count(*) = 0 then 'MISSING' else 'OK' end || '|' ||
-               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and segment_name=upper('${TAB}')),'0')
+               nvl((select to_char(round(sum(bytes)/1024/1024)) from dba_segments where owner=upper('${OWNER}') and (segment_name=upper('${TAB}') or segment_name in (select index_name from dba_indexes where table_owner=upper('${OWNER}') and table_name=upper('${TAB}')))),'0')
         from dba_tables where owner=upper('${OWNER}') and table_name=upper('${TAB}');
         SQL
             fi
@@ -205,12 +205,24 @@
         mode: "0644"
         content: "{{ source_size_mb }}\n"
 
-    - name: Persist source size on target host
+    - name: Persist source size on ADB target host
       delegate_to: target_db
       copy:
         dest: "{{ workdir }}/source_size_mb.txt"
         mode: "0644"
         content: "{{ source_size_mb }}\n"
+      when: hostvars['localhost']['target_type'] == 'adb'
+
+    - name: Persist source size on non-ADB target host
+      delegate_to: target_db
+      become: true
+      copy:
+        dest: "{{ workdir }}/source_size_mb.txt"
+        owner: oracle
+        group: oinstall
+        mode: "0644"
+        content: "{{ source_size_mb }}\n"
+      when: hostvars['localhost']['target_type'] != 'adb'
 
     - name: Check expdp_dir_path base exists on filesystem
       become: true
@@ -325,14 +337,12 @@
         export ORACLE_SID={{ source_cdb }}
         export ORACLE_HOME={{ oh.stdout | trim }}
         export PATH=$ORACLE_HOME/bin:$PATH
-        LIB=""
-        for CAND in "$ORACLE_HOME/lib/libopc.so" "$ORACLE_HOME/rdbms/lib/libopc.so"; do
-          if [ -f "$CAND" ]; then
-            LIB="$CAND"
-            break
-          fi
-        done
-        echo "LIBOPC=${LIB:-MISSING}"
+        LIB="$ORACLE_HOME/rdbms/lib/odm/libopcodm.so"
+        if [ -f "$LIB" ]; then
+          echo "LIBOPC=$LIB"
+        else
+          echo "LIBOPC=MISSING"
+        fi
         sqlplus -s / as sysdba <<EOF
         whenever sqlerror exit sql.sqlcode
         set pages 0 feedback off heading off verify off

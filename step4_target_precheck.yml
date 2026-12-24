@@ -82,6 +82,10 @@
         from dba_users where username=upper('{{ s }}');
         {% endfor %}
         {% else %}
+        {% for s in dest_schema_list %}
+        select 'DESTSCHEMA|{{ s }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
+        from dba_users where username=upper('{{ s }}');
+        {% endfor %}
         {% for t in dest_table_list %}
         select 'TABLE|{{ t }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
         from dba_tables
@@ -127,6 +131,10 @@
         from dba_users where username=upper('{{ s }}');
         {% endfor %}
         {% else %}
+        {% for s in dest_schema_list %}
+        select 'DESTSCHEMA|{{ s }}|' || case when count(*) = 0 then 'MISSING' else 'OK' end
+        from dba_users where username=upper('{{ s }}');
+        {% endfor %}
         {% for t in dest_table_list %}
         select 'TABLE|{{ t }}|' || case when count(*) = 0 then 'ABSENT' else 'EXISTS' end
         from dba_tables
@@ -158,6 +166,16 @@
 
           {{ target_probe.stdout }}
       when: "'READ WRITE' not in (target_probe.stdout | upper)"
+
+    - name: Fail if a destination schema is missing for table import
+      fail:
+        msg: |
+          Destination schemas must already exist before a table import.
+
+          {{ target_probe.stdout }}
+      when:
+        - export_mode == 'tables'
+        - (target_probe.stdout_lines | select('match', '^DESTSCHEMA\\|.*\\|MISSING$') | list | length) > 0
 
     - name: Fail if a destination schema or table already exists
       fail:
@@ -205,7 +223,7 @@
       become_user: oracle
       shell: |
         export ORACLE_HOME={{ oh.stdout | trim }}
-        if [ -f "$ORACLE_HOME/lib/libopc.so" ] || [ -f "$ORACLE_HOME/rdbms/lib/libopc.so" ]; then
+        if [ -f "$ORACLE_HOME/rdbms/lib/odm/libopcodm.so" ]; then
           echo "LIBOPC=OK"
         else
           echo "LIBOPC=MISSING"

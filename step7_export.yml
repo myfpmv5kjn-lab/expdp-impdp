@@ -209,6 +209,7 @@
       when: source_type != 'adb'
 
     - name: Read export log
+      become: "{{ source_type != 'adb' }}"
       slurp:
         src: "{{ workdir }}/expdp.log"
       register: expdp_log
@@ -230,8 +231,11 @@
         or ('ORA-' in (expdp_log.content | b64decode) and 'successfully completed' not in ((expdp_log.content | b64decode) | lower))
 
     - name: Persist dump file prefix
+      become: "{{ source_type != 'adb' }}"
       copy:
         dest: "{{ workdir }}/export.txt"
+        owner: "{{ 'oracle' if source_type != 'adb' else omit }}"
+        group: "{{ 'oinstall' if source_type != 'adb' else omit }}"
         mode: "0644"
         content: |
           REFERENCE_REMEDY={{ reference_remedy }}

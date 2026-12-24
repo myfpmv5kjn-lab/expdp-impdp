@@ -266,23 +266,42 @@
       shell: |
         set -euo pipefail
         NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
-        oci os object bulk-delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
-          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force || true
-        oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
-          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force || true
+        oci os object list --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" \
+          --all --output json > "{{ workdir }}/source_cleanup_objects.json" || true
+        python3 - "{{ workdir }}/source_cleanup_objects.json" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        try:
+            data = json.load(open(path)).get("data") or []
+        except Exception:
+            data = []
+        for item in data:
+            name = item.get("name")
+            if name:
+                print(name)
+        PY
       args:
         executable: /bin/bash
+      register: source_cleanup_objects
       failed_when: false
 
-    - name: Verify cleanup path before delete
-      fail:
-        msg: "Unexpected cleanup path"
-      when: workdir != ('/tmp/' ~ reference_remedy)
+    - name: Delete one source bucket object
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
+        oci os object delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" --name "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force
+      loop: "{{ source_cleanup_objects.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      failed_when: false
 
-    - name: Remove source bastion working directory
-      file:
-        path: "{{ workdir }}"
-        state: absent
+    - name: Delete source bucket
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
+        oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force
+      failed_when: false
 
 - name: Delete target auth tokens and target bucket
   hosts: target_bastion
@@ -363,28 +382,49 @@
       loop: "{{ target_tokens_cleanup.stdout_lines | default([]) | reject('equalto', '') | list }}"
       failed_when: false
 
-    - name: Delete target bucket objects and bucket
+    - name: Delete target bucket objects
       shell: |
         set -euo pipefail
         NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
-        oci os object bulk-delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
-          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force || true
-        oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
-          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force || true
+        oci os object list --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" \
+          --all --output json > "{{ workdir }}/target_cleanup_objects.json" || true
+        python3 - "{{ workdir }}/target_cleanup_objects.json" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        try:
+            data = json.load(open(path)).get("data") or []
+        except Exception:
+            data = []
+        for item in data:
+            name = item.get("name")
+            if name:
+                print(name)
+        PY
       args:
         executable: /bin/bash
+      register: target_cleanup_objects
       when: cross_region | bool
       failed_when: false
 
-    - name: Verify cleanup path before delete
-      fail:
-        msg: "Unexpected cleanup path"
-      when: workdir != ('/tmp/' ~ reference_remedy)
+    - name: Delete one target bucket object
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
+        oci os object delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" --name "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force
+      loop: "{{ target_cleanup_objects.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      when: cross_region | bool
+      failed_when: false
 
-    - name: Remove target bastion working directory
-      file:
-        path: "{{ workdir }}"
-        state: absent
+    - name: Delete target bucket
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
+        oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force
+      when: cross_region | bool
+      failed_when: false
 
 - name: Remove export directory and source workdir on non-ADB source
   hosts: source_db
@@ -517,6 +557,43 @@
         path: "{{ workdir }}"
         state: absent
       when: target_type != 'adb'
+
+- name: Remove bastion and Semaphore working directories
+  hosts: localhost
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+
+  tasks:
+
+    - name: Verify cleanup path before delete
+      fail:
+        msg: "Unexpected cleanup path"
+      when: workdir != ('/tmp/' ~ reference_remedy)
+
+    - name: Remove source bastion working directory
+      delegate_to: source_bastion
+      file:
+        path: "{{ workdir }}"
+        state: absent
+
+    - name: Remove target bastion working directory
+      delegate_to: target_bastion
+      file:
+        path: "{{ workdir }}"
+        state: absent
+
+    - name: Remove Semaphore dump staging directory
+      file:
+        path: "/tmp/{{ reference_remedy }}"
+        state: absent
+
+    - name: Remove Semaphore credential staging directory
+      file:
+        path: "/tmp/{{ reference_remedy }}_stage"
+        state: absent
 
     - name: Cleanup completed
       debug:

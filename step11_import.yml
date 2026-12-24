@@ -223,6 +223,7 @@
       when: target_type == 'adb'
 
     - name: Read import log
+      become: "{{ target_type != 'adb' }}"
       slurp:
         src: "{{ workdir }}/impdp.log"
       register: impdp_log

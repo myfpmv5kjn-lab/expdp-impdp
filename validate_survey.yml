@@ -67,8 +67,10 @@
       fail:
         msg: >-
           reference_remedy must be a Remedy ticket such as INC43523452345.
-          Use letters, digits, and underscore only. Received: {{ reference_remedy }}
-      when: reference_remedy is not match('^[A-Za-z][A-Za-z0-9_]{2,49}$')
+          Use letters, digits, and underscore only, maximum 30 characters,
+          because the same value is used as an Oracle directory name.
+          Received: {{ reference_remedy }}
+      when: reference_remedy is not match('^[A-Za-z][A-Za-z0-9_]{2,29}$')
 
     - name: Validate region codes
       fail:
@@ -324,16 +326,16 @@
         table_remap_pairs: "{{ dict((source_table_list | default([])) | zip(effective_remap_table_list | default([])) | list) }}"
       when: export_mode == 'tables'
 
-    - name: Check remap_table destinations follow remap_schema
+    - name: Check remap_table destinations follow the destination schemas
       fail:
         msg: >-
-          remap_table destination {{ item.1 }} does not match remap_schema
+          remap_table destination {{ item.1 }} does not match destination schema
           {{ schema_remap_pairs[item.0.split('.')[0]] }} for source {{ item.0 }}.
+          REMAP_TABLE changes the table name only. Use remap_schema to move a table to another schema.
       loop: "{{ (source_table_list | default([])) | zip(effective_remap_table_list | default([])) | list }}"
       when:
         - export_mode == 'tables'
         - remap_table_list | length > 0
-        - remap_schema_list | length > 0
         - item.1.split('.')[0] != schema_remap_pairs[item.0.split('.')[0]]
 
     - name: Destination schema list
