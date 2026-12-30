@@ -1,0 +1,144 @@
+---
+- name: Build dynamic inventory
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+
+  vars:
+    bastion_fqdn:
+      RAT1: rtr1ci00001do.snc1006.de1ds014001oci1.oraclevcn.com
+      RAT2: rtr2ci00001do.snc1006.de1ds014001oci2.oraclevcn.com
+      MIL1: rtm1ci00001do.snc1006.it1ds014001oci1.oraclevcn.com
+      MIL2: rtm2ci00001do.snc1006.it1ds014001oci2.oraclevcn.com
+      DUB1: rtd1ci00001do.snc1006.ie1ds014001oci1.oraclevcn.com
+      DUB2: rtd2ci00001do.snc1006.ie1ds014001oci2.oraclevcn.com
+    oci_region_map:
+      RAT1: eu-dcc-rating-1
+      RAT2: eu-dcc-rating-2
+      MIL1: eu-dcc-milan-1
+      MIL2: eu-dcc-milan-2
+      DUB1: eu-dcc-dublin-1
+      DUB2: eu-dcc-dublin-2
+
+  tasks:
+
+    - name: Require source_region and target_region before inventory
+      assert:
+        that:
+          - source_region is defined
+          - source_region | trim | length > 0
+          - target_region is defined
+          - target_region | trim | length > 0
+        fail_msg: "source_region and target_region are required to build the dynamic inventory."
+
+    - name: Normalize region codes
+      set_fact:
+        source_region_code: "{{ source_region | trim | upper }}"
+        target_region_code: "{{ target_region | trim | upper }}"
+
+    - name: Fail if a region code is unknown
+      fail:
+        msg: >-
+          Unknown region code. source_region={{ source_region_code }}
+          target_region={{ target_region_code }}.
+          Use RAT1, RAT2, MIL1, MIL2, DUB1, or DUB2.
+      when: >-
+        source_region_code not in bastion_fqdn
+        or target_region_code not in bastion_fqdn
+
+    - name: Detect source and target types for inventory
+      set_fact:
+        inventory_source_adb: "{{ (source_adb_connect_string | default('') | string | trim | length) > 0 }}"
+        inventory_target_adb: "{{ (target_adb_connect_string | default('') | string | trim | length) > 0 }}"
+        inventory_source_nonadb: "{{ (source_host | default('') | string | trim | length) > 0 }}"
+        inventory_target_nonadb: "{{ (target_host | default('') | string | trim | length) > 0 }}"
+
+    - name: Fail if source inventory host cannot be chosen
+      fail:
+        msg: >-
+          Source side must be ADB (source_adb_connect_string) or non-ADB (source_host).
+          Fill one set and leave the other empty.
+      when: inventory_source_adb == inventory_source_nonadb
+
+    - name: Fail if target inventory host cannot be chosen
+      fail:
+        msg: >-
+          Target side must be ADB (target_adb_connect_string) or non-ADB (target_host).
+          Fill one set and leave the other empty.
+      when: inventory_target_adb == inventory_target_nonadb
+
+    - name: Add source bastion
+      add_host:
+        name: source_bastion
+        ansible_host: "{{ bastion_fqdn[source_region_code] }}"
+        ansible_user: opc
+        ansible_ssh_private_key_file: /home/semaphore/.ssh/id_opc
+
+    - name: Add target bastion
+      add_host:
+        name: target_bastion
+        ansible_host: "{{ bastion_fqdn[target_region_code] }}"
+        ansible_user: opc
+        ansible_ssh_private_key_file: /home/semaphore/.ssh/id_opc
+
+    - name: Add source host
+      add_host:
+        name: source_db
+        ansible_host: "{{ bastion_fqdn[source_region_code] if inventory_source_adb | bool else (source_host | trim) }}"
+        ansible_user: opc
+        ansible_ssh_private_key_file: /home/semaphore/.ssh/id_opc
+
+    - name: Add target host
+      add_host:
+        name: target_db
+        ansible_host: "{{ bastion_fqdn[target_region_code] if inventory_target_adb | bool else (target_host | trim) }}"
+        ansible_user: opc
+        ansible_ssh_private_key_file: /home/semaphore/.ssh/id_opc
+
+    - name: Publish inventory facts
+      set_fact:
+        source_region_code: "{{ source_region_code }}"
+        target_region_code: "{{ target_region_code }}"
+        source_oci_region: "{{ oci_region_map[source_region_code] }}"
+        target_oci_region: "{{ oci_region_map[target_region_code] }}"
+        source_bastion_fqdn: "{{ bastion_fqdn[source_region_code] }}"
+        target_bastion_fqdn: "{{ bastion_fqdn[target_region_code] }}"
+        source_is_adb: "{{ inventory_source_adb | bool }}"
+        target_is_adb: "{{ inventory_target_adb | bool }}"
+        cross_region: "{{ source_region_code != target_region_code }}"
+
+    - name: Show dynamic inventory
+      debug:
+        msg:
+          - "SOURCE_REGION={{ source_region_code }} OCI={{ oci_region_map[source_region_code] }} BASTION={{ bastion_fqdn[source_region_code] }}"
+          - "TARGET_REGION={{ target_region_code }} OCI={{ oci_region_map[target_region_code] }} BASTION={{ bastion_fqdn[target_region_code] }}"
+          - "SOURCE_DB={{ bastion_fqdn[source_region_code] if inventory_source_adb | bool else (source_host | trim) }}"
+          - "TARGET_DB={{ bastion_fqdn[target_region_code] if inventory_target_adb | bool else (target_host | trim) }}"
+          - "CROSS_REGION={{ source_region_code != target_region_code }}"
+
+- import_playbook: validate_survey.yml
+- import_playbook: prepare_workdir.yml
+# STEP 1
+- import_playbook: step1_source_wallet.yml
+# STEP 2
+- import_playbook: step2_target_wallet.yml
+# STEP 3
+- import_playbook: step3_source_precheck.yml
+# STEP 4
+- import_playbook: step4_target_precheck.yml
+# STEP 5
+- import_playbook: step5_bucket.yml
+# STEP 6
+- import_playbook: step6_source_credential.yml
+# STEP 7
+- import_playbook: step7_export.yml
+# STEP 8
+- import_playbook: step8_copy_export.yml
+# STEP 9
+- import_playbook: step9_wait_replication.yml
+# STEP 10
+- import_playbook: step10_target_credential.yml
+# STEP 11
+- import_playbook: step11_import.yml
+# STEP 12
+- import_playbook: step12_cleanup.yml

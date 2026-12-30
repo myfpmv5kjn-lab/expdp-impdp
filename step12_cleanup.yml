@@ -1,0 +1,739 @@
+---
+- name: Drop source DBMS_CLOUD credential
+  hosts: source_db
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    source_type: "{{ hostvars['localhost']['source_type'] }}"
+    source_cdb: "{{ hostvars['localhost']['source_cdb'] }}"
+    source_pdb: "{{ hostvars['localhost']['source_pdb'] }}"
+    credential_name: "{{ hostvars['localhost']['credential_name'] }}"
+    use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    wallet_dir: "{{ hostvars['localhost']['workdir'] }}/source_wallet"
+    source_adb_connect_string: "{{ hostvars['localhost']['source_adb_connect_string'] }}"
+
+  tasks:
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ source_cdb }}:" /etc/oratab | cut -d: -f2
+      register: oh
+      changed_when: false
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Drop source credential on non-ADB
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ source_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        set verify off echo off
+        alter session set container={{ source_pdb }};
+        begin
+          dbms_cloud.drop_credential('{{ credential_name }}');
+        exception
+          when others then null;
+        end;
+        /
+        exit
+        EOF
+      register: source_credential_drop_nonadb
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Show source credential cleanup
+      debug:
+        var: source_credential_drop_nonadb.stdout_lines
+      when:
+        - source_type != 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Write source ADMIN password file for cleanup
+      copy:
+        dest: "{{ workdir }}/source_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['source_adb_admin_pass'] }}"
+      no_log: true
+      when:
+        - source_type == 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Drop source credential on ADB
+      shell: |
+        set -euo pipefail
+        export TNS_ADMIN="{{ wallet_dir }}"
+        PASS=$(tr -d '\r' < "{{ workdir }}/source_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        OUT=$(sqlplus -s -L /nolog <<EOF
+        set verify off echo off define off
+        connect ADMIN/"${PASS}"@{{ source_adb_connect_string }}
+        begin
+          dbms_cloud.drop_credential('{{ credential_name }}');
+        exception
+          when others then null;
+        end;
+        /
+        exit
+        EOF
+        2>&1
+        )
+        RC=$?
+        set -e
+        printf '%s\n' "$OUT" | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
+        rm -f "{{ workdir }}/source_adb_admin.pass"
+        exit $RC
+      args:
+        executable: /bin/bash
+      register: source_credential_drop
+      when:
+        - source_type == 'adb'
+        - not (use_expdp_dir | bool)
+
+    - name: Show source credential cleanup
+      debug:
+        var: source_credential_drop.stdout_lines
+      when:
+        - source_type == 'adb'
+        - not (use_expdp_dir | bool)
+
+- name: Drop target DBMS_CLOUD credential
+  hosts: target_db
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    target_type: "{{ hostvars['localhost']['target_type'] }}"
+    target_cdb: "{{ hostvars['localhost']['target_cdb'] }}"
+    target_pdb: "{{ hostvars['localhost']['target_pdb'] }}"
+    credential_name: "{{ hostvars['localhost']['credential_name'] }}"
+    wallet_dir: "{{ hostvars['localhost']['workdir'] }}/target_wallet"
+    target_adb_connect_string: "{{ hostvars['localhost']['target_adb_connect_string'] }}"
+
+  tasks:
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ target_cdb }}:" /etc/oratab | cut -d: -f2
+      register: oh
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Drop target credential on non-ADB
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ target_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        set verify off echo off
+        alter session set container={{ target_pdb }};
+        begin
+          dbms_cloud.drop_credential('{{ credential_name }}');
+        exception
+          when others then null;
+        end;
+        /
+        exit
+        EOF
+      register: target_credential_drop_nonadb
+      when: target_type != 'adb'
+
+    - name: Show target credential cleanup
+      debug:
+        var: target_credential_drop_nonadb.stdout_lines
+      when: target_type != 'adb'
+
+    - name: Write target ADMIN password file for cleanup
+      copy:
+        dest: "{{ workdir }}/target_adb_admin.pass"
+        mode: "0600"
+        content: "{{ hostvars['localhost']['target_adb_admin_pass'] }}"
+      no_log: true
+      when: target_type == 'adb'
+
+    - name: Drop target credential on ADB
+      shell: |
+        set -euo pipefail
+        export TNS_ADMIN="{{ wallet_dir }}"
+        PASS=$(tr -d '\r' < "{{ workdir }}/target_adb_admin.pass" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        set +e
+        OUT=$(sqlplus -s -L /nolog <<EOF
+        set verify off echo off define off
+        connect ADMIN/"${PASS}"@{{ target_adb_connect_string }}
+        begin
+          dbms_cloud.drop_credential('{{ credential_name }}');
+        exception
+          when others then null;
+        end;
+        /
+        exit
+        EOF
+        2>&1
+        )
+        RC=$?
+        set -e
+        printf '%s\n' "$OUT" | python3 -c 'import sys; secret=sys.argv[1]; text=sys.stdin.read(); print(text.replace(secret, "********") if secret else text, end="")' "$PASS"
+        rm -f "{{ workdir }}/target_adb_admin.pass"
+        exit $RC
+      args:
+        executable: /bin/bash
+      register: target_credential_drop
+      when: target_type == 'adb'
+
+    - name: Show target ADB credential cleanup
+      debug:
+        var: target_credential_drop.stdout_lines
+      when: target_type == 'adb'
+
+- name: Delete source auth tokens, dumps, replication, and source bucket
+  hosts: source_bastion
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    source_oci_region: "{{ hostvars['localhost']['source_oci_region'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+
+  tasks:
+
+    - name: Delete source auth tokens created for this run
+      shell: |
+        set -euo pipefail
+        USER_OCID=$(python3 - "{{ oci_cli_config_file }}" "{{ oci_cli_profile }}" <<'PY'
+        import sys
+        cfg, profile = sys.argv[1], sys.argv[2]
+        current = None
+        user = None
+        with open(cfg) as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    current = line[1:-1]
+                    continue
+                if current == profile and line.lower().startswith("user"):
+                    user = line.split("=", 1)[1].strip()
+        print(user or "")
+        PY
+        )
+        if [ -z "$USER_OCID" ]; then
+          echo "No user OCID; skipping source auth token delete"
+          exit 0
+        fi
+        oci iam auth-token list --user-id "$USER_OCID" \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}" \
+          --all --output json > "{{ workdir }}/source_auth_tokens.json" || true
+        python3 - "{{ workdir }}/source_auth_tokens.json" "{{ reference_remedy }}" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        data = json.load(open(path)).get("data") or []
+        ticket = sys.argv[2]
+        allowed = {ticket, ticket + "-SRC", ticket + "-TGT"}
+        for item in data:
+            token_id = str(item.get("id") or "")
+            if str(item.get("description") or "") in allowed and token_id.startswith("ocid1."):
+                print(token_id)
+        PY
+      args:
+        executable: /bin/bash
+      register: source_tokens_cleanup
+      failed_when: false
+
+    - name: Show source auth tokens selected for cleanup
+      debug:
+        var: source_tokens_cleanup.stdout_lines
+
+    - name: Delete one source auth token
+      shell: |
+        USER_OCID=$(python3 - "{{ oci_cli_config_file }}" "{{ oci_cli_profile }}" <<'PY'
+        import sys
+        cfg, profile = sys.argv[1], sys.argv[2]
+        current = None
+        with open(cfg) as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    current = line[1:-1]
+                    continue
+                if current == profile and line.lower().startswith("user"):
+                    print(line.split("=", 1)[1].strip())
+        PY
+        )
+        oci iam auth-token delete --user-id "$USER_OCID" --auth-token-id "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}" --force
+      loop: "{{ source_tokens_cleanup.stdout_lines | default([]) | map('trim') | select('match', '^ocid1\\.') | list }}"
+      register: source_token_delete_results
+      failed_when: false
+
+    - name: Show source auth token delete results
+      debug:
+        var: source_token_delete_results.results
+      when: source_token_delete_results.results is defined
+
+    - name: Delete replication policy
+      shell: |
+        set -euo pipefail
+        NS=$(awk -F= '/^SOURCE_NAMESPACE=/{print $2}' "{{ workdir }}/bucket.txt" 2>/dev/null || true)
+        [ -z "${NS:-}" ] && NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
+        oci os replication list-replication-policies --bucket-name "{{ bucket_name }}" --namespace-name "$NS" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" \
+          --all --output json > "{{ workdir }}/replication_policies.json" || true
+        python3 - "{{ workdir }}/replication_policies.json" "{{ reference_remedy }}" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        try:
+            data = json.load(open(path)).get("data") or []
+        except Exception:
+            data = []
+        for item in data:
+            if str(item.get("name") or "") == sys.argv[2]:
+                print(item.get("id"))
+        PY
+      args:
+        executable: /bin/bash
+      register: replication_ids
+      when: cross_region | bool
+      failed_when: false
+
+    - name: Delete one replication policy
+      shell: |
+        NS=$(awk -F= '/^SOURCE_NAMESPACE=/{print $2}' "{{ workdir }}/bucket.txt")
+        oci os replication delete-replication-policy \
+          --bucket-name "{{ bucket_name }}" \
+          --namespace-name "$NS" \
+          --replication-id "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ source_oci_region }}" \
+          --force
+      loop: "{{ replication_ids.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      register: replication_delete_results
+      when: cross_region | bool
+      failed_when: false
+
+    - name: Show replication policy delete results
+      debug:
+        var: replication_delete_results.results
+      when:
+        - cross_region | bool
+        - replication_delete_results.results is defined
+
+    - name: Delete source bucket objects and bucket
+      shell: |
+        set -euo pipefail
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
+        oci os object list --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" \
+          --all --output json > "{{ workdir }}/source_cleanup_objects.json" || true
+        python3 - "{{ workdir }}/source_cleanup_objects.json" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        try:
+            data = json.load(open(path)).get("data") or []
+        except Exception:
+            data = []
+        for item in data:
+            name = item.get("name")
+            if name:
+                print(name)
+        PY
+      args:
+        executable: /bin/bash
+      register: source_cleanup_objects
+      failed_when: false
+
+    - name: Show source bucket objects selected for cleanup
+      debug:
+        var: source_cleanup_objects.stdout_lines
+
+    - name: Delete one source bucket object
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
+        oci os object delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" --name "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force
+      loop: "{{ source_cleanup_objects.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      register: source_object_delete_results
+      failed_when: false
+
+    - name: Show source bucket object delete results
+      debug:
+        var: source_object_delete_results.results
+      when: source_object_delete_results.results is defined
+
+    - name: Delete source bucket
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --query data --raw-output)
+        oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ source_oci_region }}" --force
+      register: source_bucket_delete
+      failed_when: false
+
+    - name: Show source bucket delete result
+      debug:
+        msg:
+          - "rc={{ source_bucket_delete.rc | default('') }}"
+          - "{{ source_bucket_delete.stdout | default('') }}"
+          - "{{ source_bucket_delete.stderr | default('') }}"
+
+- name: Delete target auth tokens and target bucket
+  hosts: target_bastion
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    oci_cli_config_file: "{{ hostvars['localhost']['oci_cli_config_file'] }}"
+    oci_cli_profile: "{{ hostvars['localhost']['oci_cli_profile'] }}"
+    target_oci_region: "{{ hostvars['localhost']['target_oci_region'] }}"
+    bucket_name: "{{ hostvars['localhost']['bucket_name'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+    cross_region: "{{ hostvars['localhost']['cross_region'] }}"
+
+  tasks:
+
+    - name: Delete target auth tokens created for this run
+      shell: |
+        set -euo pipefail
+        USER_OCID=$(python3 - "{{ oci_cli_config_file }}" "{{ oci_cli_profile }}" <<'PY'
+        import sys
+        cfg, profile = sys.argv[1], sys.argv[2]
+        current = None
+        user = None
+        with open(cfg) as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    current = line[1:-1]
+                    continue
+                if current == profile and line.lower().startswith("user"):
+                    user = line.split("=", 1)[1].strip()
+        print(user or "")
+        PY
+        )
+        oci iam auth-token list --user-id "$USER_OCID" \
+          --config-file "{{ oci_cli_config_file }}" \
+          --profile "{{ oci_cli_profile }}" \
+          --region "{{ target_oci_region }}" \
+          --all --output json > "{{ workdir }}/target_auth_tokens.json" || true
+        python3 - "{{ workdir }}/target_auth_tokens.json" "{{ reference_remedy }}" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        try:
+            data = json.load(open(path)).get("data") or []
+        except Exception:
+            data = []
+        ticket = sys.argv[2]
+        allowed = {ticket, ticket + "-SRC", ticket + "-TGT"}
+        for item in data:
+            token_id = str(item.get("id") or "")
+            if str(item.get("description") or "") in allowed and token_id.startswith("ocid1."):
+                print(token_id)
+        PY
+      args:
+        executable: /bin/bash
+      register: target_tokens_cleanup
+      failed_when: false
+
+    - name: Show target auth tokens selected for cleanup
+      debug:
+        var: target_tokens_cleanup.stdout_lines
+
+    - name: Delete one target auth token
+      shell: |
+        USER_OCID=$(python3 - "{{ oci_cli_config_file }}" "{{ oci_cli_profile }}" <<'PY'
+        import sys
+        cfg, profile = sys.argv[1], sys.argv[2]
+        current = None
+        with open(cfg) as fh:
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    current = line[1:-1]
+                    continue
+                if current == profile and line.lower().startswith("user"):
+                    print(line.split("=", 1)[1].strip())
+        PY
+        )
+        oci iam auth-token delete --user-id "$USER_OCID" --auth-token-id "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" \
+          --region "{{ target_oci_region }}" --force
+      loop: "{{ target_tokens_cleanup.stdout_lines | default([]) | map('trim') | select('match', '^ocid1\\.') | list }}"
+      register: target_token_delete_results
+      failed_when: false
+
+    - name: Show target auth token delete results
+      debug:
+        var: target_token_delete_results.results
+      when: target_token_delete_results.results is defined
+
+    - name: Delete target bucket objects
+      shell: |
+        set -euo pipefail
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
+        oci os object list --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" \
+          --all --output json > "{{ workdir }}/target_cleanup_objects.json" || true
+        python3 - "{{ workdir }}/target_cleanup_objects.json" <<'PY'
+        import json, sys, os
+        path = sys.argv[1]
+        if not os.path.exists(path):
+            raise SystemExit(0)
+        try:
+            data = json.load(open(path)).get("data") or []
+        except Exception:
+            data = []
+        for item in data:
+            name = item.get("name")
+            if name:
+                print(name)
+        PY
+      args:
+        executable: /bin/bash
+      register: target_cleanup_objects
+      when: cross_region | bool
+      failed_when: false
+
+    - name: Show target bucket objects selected for cleanup
+      debug:
+        var: target_cleanup_objects.stdout_lines
+      when: cross_region | bool
+
+    - name: Delete one target bucket object
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
+        oci os object delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" --name "{{ item }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force
+      loop: "{{ target_cleanup_objects.stdout_lines | default([]) | reject('equalto', '') | list }}"
+      register: target_object_delete_results
+      when: cross_region | bool
+      failed_when: false
+
+    - name: Show target bucket object delete results
+      debug:
+        var: target_object_delete_results.results
+      when:
+        - cross_region | bool
+        - target_object_delete_results.results is defined
+
+    - name: Delete target bucket
+      shell: |
+        NS=$(oci os ns get --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --query data --raw-output)
+        oci os bucket delete --namespace-name "$NS" --bucket-name "{{ bucket_name }}" \
+          --config-file "{{ oci_cli_config_file }}" --profile "{{ oci_cli_profile }}" --region "{{ target_oci_region }}" --force
+      register: target_bucket_delete
+      when: cross_region | bool
+      failed_when: false
+
+    - name: Show target bucket delete result
+      debug:
+        msg:
+          - "rc={{ target_bucket_delete.rc | default('') }}"
+          - "{{ target_bucket_delete.stdout | default('') }}"
+          - "{{ target_bucket_delete.stderr | default('') }}"
+      when: cross_region | bool
+
+- name: Remove export directory and source workdir on non-ADB source
+  hosts: source_db
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    source_type: "{{ hostvars['localhost']['source_type'] }}"
+    source_cdb: "{{ hostvars['localhost']['source_cdb'] }}"
+    source_pdb: "{{ hostvars['localhost']['source_pdb'] }}"
+    use_expdp_dir: "{{ hostvars['localhost']['use_expdp_dir'] }}"
+    expdp_full_path: "{{ hostvars['localhost']['expdp_full_path'] }}"
+    expdp_is_asm: "{{ hostvars['localhost']['expdp_is_asm'] }}"
+    directory_name: "{{ hostvars['localhost']['directory_name'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+
+  tasks:
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ source_cdb }}:" /etc/oratab | cut -d: -f2
+      register: oh
+      changed_when: false
+      when: source_type != 'adb'
+
+    - name: Drop export directory object
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ source_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        alter session set container={{ source_pdb }};
+        drop directory {{ directory_name }};
+        exit
+        EOF
+      when:
+        - source_type != 'adb'
+      failed_when: false
+
+    - name: Delete filesystem export directory
+      become: true
+      file:
+        path: "{{ expdp_full_path }}"
+        state: absent
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - not (expdp_is_asm | bool)
+
+    - name: Delete ASM export directory
+      become: true
+      become_user: grid
+      shell: |
+        export ORACLE_SID=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f1)
+        export ORACLE_HOME=$(grep '^+ASM' /etc/oratab | head -1 | cut -d: -f2)
+        export PATH=$ORACLE_HOME/bin:$PATH
+        asmcmd rm -rf "{{ expdp_full_path }}"
+      when:
+        - source_type != 'adb'
+        - use_expdp_dir | bool
+        - expdp_is_asm | bool
+      failed_when: false
+
+    - name: Verify source cleanup path
+      fail:
+        msg: "Unexpected cleanup path"
+      when:
+        - source_type != 'adb'
+        - workdir != ('/tmp/' ~ reference_remedy)
+
+    - name: Remove source DB working directory
+      become: true
+      file:
+        path: "{{ workdir }}"
+        state: absent
+      when: source_type != 'adb'
+
+- name: Remove target workdir on non-ADB target
+  hosts: target_db
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    target_type: "{{ hostvars['localhost']['target_type'] }}"
+    target_cdb: "{{ hostvars['localhost']['target_cdb'] }}"
+    target_pdb: "{{ hostvars['localhost']['target_pdb'] }}"
+    directory_name: "{{ hostvars['localhost']['directory_name'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+
+  tasks:
+
+    - name: Discover Oracle Home
+      become: true
+      become_user: oracle
+      shell: |
+        grep "^{{ target_cdb }}:" /etc/oratab | cut -d: -f2
+      register: oh
+      changed_when: false
+      when: target_type != 'adb'
+
+    - name: Drop import directory object
+      become: true
+      become_user: oracle
+      shell: |
+        export ORACLE_SID={{ target_cdb }}
+        export ORACLE_HOME={{ oh.stdout | trim }}
+        export PATH=$ORACLE_HOME/bin:$PATH
+        sqlplus -s / as sysdba <<EOF
+        alter session set container={{ target_pdb }};
+        drop directory {{ directory_name }};
+        exit
+        EOF
+      when: target_type != 'adb'
+      failed_when: false
+
+    - name: Verify target cleanup path
+      fail:
+        msg: "Unexpected cleanup path"
+      when:
+        - target_type != 'adb'
+        - workdir != ('/tmp/' ~ reference_remedy)
+
+    - name: Remove target DB working directory
+      become: true
+      file:
+        path: "{{ workdir }}"
+        state: absent
+      when: target_type != 'adb'
+
+- name: Remove bastion and Semaphore working directories
+  hosts: localhost
+  gather_facts: false
+  tags: [step12]
+  vars:
+    workdir: "{{ hostvars['localhost']['workdir'] }}"
+    reference_remedy: "{{ hostvars['localhost']['reference_remedy'] }}"
+
+  tasks:
+
+    - name: Verify cleanup path before delete
+      fail:
+        msg: "Unexpected cleanup path"
+      when: workdir != ('/tmp/' ~ reference_remedy)
+
+    - name: Remove source bastion working directory
+      delegate_to: source_bastion
+      file:
+        path: "{{ workdir }}"
+        state: absent
+
+    - name: Remove target bastion working directory
+      delegate_to: target_bastion
+      file:
+        path: "{{ workdir }}"
+        state: absent
+
+    - name: Remove Semaphore dump staging directory
+      file:
+        path: "/tmp/{{ reference_remedy }}"
+        state: absent
+
+    - name: Remove Semaphore credential staging directory
+      file:
+        path: "/tmp/{{ reference_remedy }}_stage"
+        state: absent
+
+    - name: Remove staged ASM export log
+      delegate_to: source_db
+      become: true
+      file:
+        path: "/tmp/{{ reference_remedy }}_expdp_datapump.log"
+        state: absent
+      failed_when: false
+      when: hostvars['localhost']['source_type'] != 'adb'
+
+    - name: Cleanup completed
+      debug:
+        msg: "Cleanup finished for {{ reference_remedy }}"
